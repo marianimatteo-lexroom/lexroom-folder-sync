@@ -10,6 +10,17 @@ struct StoredFolder: Codable, Identifiable, Equatable {
     var bookmark: Data
 }
 
+/// Settings form fields. Owned by AppModel so typed text survives view re-renders and window re-opens.
+@MainActor
+final class SettingsForm: ObservableObject {
+    @Published var endpointInput: String
+    @Published var tokenInput = ""
+
+    init(endpoint: String) {
+        endpointInput = endpoint
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var stats = SyncStats()
@@ -19,6 +30,7 @@ final class AppModel: ObservableObject {
     @Published var message: String?
 
     @Published private(set) var endpoint: String
+    let form: SettingsForm
 
     private enum Keys {
         static let endpoint = "endpoint"
@@ -31,7 +43,9 @@ final class AppModel: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
-        endpoint = defaults.string(forKey: Keys.endpoint) ?? ""
+        let savedEndpoint = defaults.string(forKey: Keys.endpoint) ?? ""
+        endpoint = savedEndpoint
+        form = SettingsForm(endpoint: savedEndpoint)
 
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LexroomFolderSync", isDirectory: true)

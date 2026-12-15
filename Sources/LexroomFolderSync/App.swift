@@ -8,11 +8,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// One model for the whole process (created lazily on first use, on the main actor).
+@MainActor private let sharedModel = AppModel()
+
 @main
 @MainActor
 struct LexroomFolderSyncApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel()
+    private let model = sharedModel
 
     var body: some Scene {
         MenuBarExtra {
@@ -23,7 +26,7 @@ struct LexroomFolderSyncApp: App {
         .menuBarExtraStyle(.menu)
 
         Window("Lexroom Folder Sync Settings", id: "settings") {
-            SettingsView(model: model)
+            SettingsView(model: model, form: model.form)
         }
     }
 }

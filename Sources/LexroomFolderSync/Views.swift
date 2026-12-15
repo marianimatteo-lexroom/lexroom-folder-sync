@@ -41,25 +41,19 @@ struct MenuContent: View {
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
-    @State private var tokenInput = ""
-    @State private var endpointInput: String
-
-    init(model: AppModel) {
-        self.model = model
-        _endpointInput = State(initialValue: model.endpoint)
-    }
+    @ObservedObject var form: SettingsForm
 
     var body: some View {
         Form {
             Section("Lexroom") {
-                TextField("Endpoint URL", text: $endpointInput, prompt: Text("https://api.example.com"))
-                    .onSubmit { model.saveEndpoint(endpointInput) }
-                SecureField("API token", text: $tokenInput, prompt: Text(model.hasToken ? "Saved in Keychain (enter a new one to replace)" : "Paste token"))
+                TextField("Endpoint URL", text: $form.endpointInput, prompt: Text("https://api.example.com"))
+                    .onSubmit { model.saveEndpoint(form.endpointInput) }
+                SecureField("API token", text: $form.tokenInput, prompt: Text(model.hasToken ? "Saved in Keychain (enter a new one to replace)" : "Paste token"))
                 HStack {
-                    Button("Save endpoint") { model.saveEndpoint(endpointInput) }
-                        .disabled(endpointInput.trimmingCharacters(in: .whitespaces) == model.endpoint)
-                    Button("Save token") { model.saveToken(tokenInput); tokenInput = "" }
-                        .disabled(tokenInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Save endpoint") { model.saveEndpoint(form.endpointInput) }
+                        .disabled(form.endpointInput.trimmingCharacters(in: .whitespaces) == model.endpoint)
+                    Button("Save token") { model.saveToken(form.tokenInput); form.tokenInput = "" }
+                        .disabled(form.tokenInput.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Remove token") { model.removeToken() }.disabled(!model.hasToken)
                 }
                 if let message = model.message { Text(message).font(.caption).foregroundStyle(.secondary) }
