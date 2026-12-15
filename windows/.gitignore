@@ -1,0 +1,6 @@
+bin/
+obj/
+publish/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
