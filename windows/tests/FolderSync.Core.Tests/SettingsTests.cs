@@ -75,6 +75,76 @@ public class SettingsTests
         settings.RemoveFolder(PathUtil.RootId(root.Full("A")));
         Assert.Equal(new[] { root.Full("A-b") }, settings.Roots.Select(r => r.Path));
     }
+
+    [Fact]
+    public void RejectsATokenThatCannotBeSentInAHeader()
+    {
+        using var dir = new TestDir();
+        var secrets = new MemorySecretStore();
+        var settings = new SettingsStore(dir.Full("app"), secrets);
+        Assert.Throws<ArgumentException>(() => settings.SetToken("abc\ndef"));
+        Assert.Throws<ArgumentException>(() => settings.SetToken("tök€n"));
+        Assert.Null(secrets.Secret);
+    }
+
+    [Fact]
+    public void AddFolderRejectsASymlinkOrJunction()
+    {
+        if (OperatingSystem.IsWindows()) return;   // creating links needs elevated rights there
+        using var root = new TestDir();
+        Directory.CreateDirectory(root.Full("real"));
+        Directory.CreateSymbolicLink(root.Full("link"), root.Full("real"));
+        var settings = new SettingsStore(root.Full("app"), new MemorySecretStore());
+        var error = settings.AddFolder(root.Full("link"));
+        Assert.NotNull(error);
+        Assert.Contains("shortcut", error);
+        Assert.Null(settings.AddFolder(root.Full("real")));
+        Assert.Single(settings.Roots);
+    }
+}
+
+public class CredentialsSaverTests
+{
+    private sealed class FailingSecretStore : ISecretStore
+    {
+        public string? Load() => null;
+        public void Save(string? secret) => throw new System.Security.Cryptography.CryptographicException("DPAPI is not available");
+    }
+
+    [Fact]
+    public async Task ASavedEndpointResetsTheSyncStateEvenWhenTheTokenStepFails()
+    {
+        using var rig = new Rig();
+        using var data = new TestDir();
+        rig.Dir.Write("Rossi/a.pdf", "a");
+        var engine = rig.Engine(new MockUploader());
+        await engine.RunUntilSettledAsync();
+        Assert.Equal(1, engine.Stats().Uploaded);
+
+        var settings = new SettingsStore(data.Full("app"), new FailingSecretStore());
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(
+            () => CredentialsSaver.Save(settings, engine, "https://new.example.com", "valid-token-placeholder"));
+
+        Assert.Equal("https://new.example.com", settings.Endpoint);   // the endpoint did change...
+        var s = engine.Stats();
+        Assert.Equal((0, 1), (s.Uploaded, s.Pending));                // ...so everything is queued for the new server
+    }
+
+    [Fact]
+    public async Task SavingTheSameValuesOrBlankFieldsChangesNothing()
+    {
+        using var rig = new Rig();
+        using var data = new TestDir();
+        rig.Dir.Write("Rossi/a.pdf", "a");
+        var engine = rig.Engine(new MockUploader());
+        await engine.RunUntilSettledAsync();
+        var settings = new SettingsStore(data.Full("app"), new MemorySecretStore());
+        Assert.True(CredentialsSaver.Save(settings, engine, "https://api.example.com", "token-placeholder"));
+        await engine.RunUntilSettledAsync();
+        Assert.False(CredentialsSaver.Save(settings, engine, "https://api.example.com/", "token-placeholder"));
+        Assert.False(CredentialsSaver.Save(settings, engine, "", "  "));
+        Assert.Equal(1, engine.Stats().Uploaded);
+    }
 }
 
 public class StatusTextTests

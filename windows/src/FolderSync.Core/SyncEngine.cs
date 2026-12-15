@@ -117,7 +117,7 @@ public sealed class SyncEngine
     {
         Task? task;
         lock (gate) { loopCts?.Cancel(); task = loopTask; loopTask = null; }
-        if (task != null) { try { await task; } catch (OperationCanceledException) { } }
+        if (task != null) { try { await task.ConfigureAwait(false); } catch (OperationCanceledException) { } }
     }
 
     private async Task LoopAsync(CancellationToken ct)
@@ -130,13 +130,13 @@ public sealed class SyncEngine
                 lock (gate) run = !paused;
                 if (run)
                 {
-                    if (IsScanDue()) await ScanAllAsync();
-                    await ProcessAsync(ct);
+                    if (IsScanDue()) await ScanAllAsync().ConfigureAwait(false);
+                    await ProcessAsync(ct).ConfigureAwait(false);
                 }
-                await clock.Delay(config.Tick, ct);
+                await clock.Delay(config.Tick, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { break; }
-            catch (Exception e) { log("sync loop error: " + e.Message); try { await clock.Delay(config.Tick, ct); } catch (OperationCanceledException) { break; } }
+            catch (Exception e) { log("sync loop error: " + e.Message); try { await clock.Delay(config.Tick, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; } }
         }
     }
 
@@ -158,8 +158,8 @@ public sealed class SyncEngine
     public async Task RescanNowAsync(CancellationToken ct = default)
     {
         lock (gate) { store.ResetErrors(); globalError = null; }
-        await ScanAllAsync();
-        await ProcessAsync(ct);
+        await ScanAllAsync().ConfigureAwait(false);
+        await ProcessAsync(ct).ConfigureAwait(false);
     }
 
     public SyncStats Stats()
@@ -183,10 +183,10 @@ public sealed class SyncEngine
     public async Task<SyncStats> RunUntilSettledAsync(TimeSpan? timeout = null, bool waitForRetries = false, CancellationToken ct = default)
     {
         var deadline = clock.UtcNow + (timeout ?? TimeSpan.FromSeconds(120));
-        await ScanAllAsync();
+        await ScanAllAsync().ConfigureAwait(false);
         while (clock.UtcNow < deadline)
         {
-            await ProcessAsync(ct);
+            await ProcessAsync(ct).ConfigureAwait(false);
             var t = Epoch();
             var hashing = store.FilesNeedingHash(t, config.MaxAttempts).Count;
             var uploading = store.FilesReadyToUpload(t, config.MaxAttempts).Count;
@@ -194,7 +194,7 @@ public sealed class SyncEngine
             string? blocked;
             lock (gate) blocked = globalError;
             if ((hashing == 0 && uploading == 0 && waiting == 0) || blocked != null) break;
-            await clock.Delay(TimeSpan.FromSeconds(Math.Min(0.5, config.Tick.TotalSeconds)), ct);
+            await clock.Delay(TimeSpan.FromSeconds(Math.Min(0.5, config.Tick.TotalSeconds)), ct).ConfigureAwait(false);
         }
         return Stats();
     }
@@ -215,7 +215,7 @@ public sealed class SyncEngine
             var anyReachable = false;
             foreach (var root in snapshot)
             {
-                var result = await Task.Run(() => Scanner.Scan(fs, root.Path, "", filter));
+                var result = await Task.Run(() => Scanner.Scan(fs, root.Path, "", filter)).ConfigureAwait(false);
                 anyReachable |= Apply(result, root, "");
             }
             lock (gate)
@@ -253,7 +253,7 @@ public sealed class SyncEngine
                 case FileKind.Directory:
                     if (filter.ShouldDescend(parts[^1]))
                     {
-                        var result = await Task.Run(() => Scanner.Scan(fs, root.Path, rel, filter));
+                        var result = await Task.Run(() => Scanner.Scan(fs, root.Path, rel, filter)).ConfigureAwait(false);
                         Apply(result, root, rel);
                     }
                     break;
@@ -262,6 +262,8 @@ public sealed class SyncEngine
                         lock (gate) Observe(root, rel, meta.Value.Size, meta.Value.MtimeTicks);
                     break;
                 case null:
+                    // A null stat is only a deletion while the root itself is still there.
+                    if (!RootIsUp(root)) continue;
                     lock (gate) foreach (var known in store.RelPaths(root.Id, rel)) Forget(root.Id, known);
                     break;
             }
@@ -288,8 +290,9 @@ public sealed class SyncEngine
                 foreach (var rel in store.RelPaths(root.Id, subpath))
                 {
                     if (found.Contains(rel)) continue;
-                    // A folder that failed to list says nothing about its files.
+                    // A folder that failed to list, or an entry that could not be stat-ed, says nothing about its files.
                     if (result.UnreadableFolders.Any(u => rel.StartsWith(u + "/", StringComparison.Ordinal))) continue;
+                    if (result.Unstatable.Any(u => rel == u || rel.StartsWith(u + "/", StringComparison.Ordinal))) continue;
                     Forget(root.Id, rel);
                 }
             });
@@ -331,8 +334,8 @@ public sealed class SyncEngine
         }
         try
         {
-            await HashStableFilesAsync(abort);
-            await UploadPendingAsync(abort, ct);
+            await HashStableFilesAsync(abort).ConfigureAwait(false);
+            await UploadPendingAsync(abort, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -364,20 +367,30 @@ public sealed class SyncEngine
             rootsSnapshot = new Dictionary<string, WatchedRoot>(roots);
             candidates = store.FilesNeedingHash(Epoch(), config.MaxAttempts);
         }
-        var statted = candidates
-            .Where(rec => rootsSnapshot.ContainsKey(rec.RootId))
-            .Select(rec => (Rec: rec, Root: rootsSnapshot[rec.RootId], Abs: PathUtil.Join(rootsSnapshot[rec.RootId].Path, rec.RelPath)))
-            .Select(x => (x.Rec, x.Root, x.Abs, Meta: fs.GetMeta(x.Abs)))
-            .ToList();
+        var rootUpCache = new Dictionary<string, bool>();
+        var statted = new List<(FileRecord Rec, WatchedRoot Root, string Abs, FileMeta? Meta, bool RootUp)>();
+        foreach (var rec in candidates)
+        {
+            if (!rootsSnapshot.TryGetValue(rec.RootId, out var root)) continue;
+            var abs = PathUtil.Join(root.Path, rec.RelPath);
+            var meta = fs.GetMeta(abs);
+            var up = true;
+            if (meta == null && !rootUpCache.TryGetValue(root.Id, out up)) rootUpCache[root.Id] = up = RootIsUp(root);
+            statted.Add((rec, root, abs, meta, up));
+        }
 
         var ready = new List<(FileRecord Rec, string Abs)>();
         lock (gate)
         {
             var t = clock.UtcNow;
-            foreach (var (rec, root, abs, meta) in statted)
+            foreach (var (rec, root, abs, meta, rootUp) in statted)
             {
                 if (!roots.ContainsKey(rec.RootId)) continue;
-                if (meta is not { Kind: FileKind.File } m) { Forget(rec.RootId, rec.RelPath); continue; }
+                if (meta is not { Kind: FileKind.File } m)
+                {
+                    if (rootUp) Forget(rec.RootId, rec.RelPath);   // an unreachable root says nothing about its files
+                    continue;
+                }
                 if (m.Size != rec.Size || m.MtimeTicks != rec.MtimeTicks) { Observe(root, rec.RelPath, m.Size, m.MtimeTicks); continue; }
                 var k = Key(rec.RootId, rec.RelPath);
                 if (!seen.TryGetValue(k, out var obs) || obs.Size != m.Size || obs.MtimeTicks != m.MtimeTicks)
@@ -418,7 +431,7 @@ public sealed class SyncEngine
                 var t = Epoch();
                 switch (outcome)
                 {
-                    case HashOk ok: store.SetHash(ok.Rec.RootId, ok.Rec.RelPath, ok.Hash, t); break;
+                    case HashOk ok: store.SetHash(ok.Rec.RootId, ok.Rec.RelPath, ok.Hash, ok.Rec.Size, ok.Rec.MtimeTicks, t); break;
                     case HashChanged ch: seen.Remove(Key(ch.Rec.RootId, ch.Rec.RelPath)); break;
                     case HashFailed f:
                         var attempts = f.Rec.Attempts + 1;
@@ -456,13 +469,15 @@ public sealed class SyncEngine
         {
             if (abort.IsSet || !rootsSnapshot.TryGetValue(rec.RootId, out var root) || rec.Hash == null) return new Skipped();
             var abs = PathUtil.Join(root.Path, rec.RelPath);
-            if (fs.GetMeta(abs) is not { Kind: FileKind.File } meta) return new Missing(rec);
+            var current = fs.GetMeta(abs);
+            if (current is not { Kind: FileKind.File } meta)
+                return current == null && !RootIsUp(root) ? new Skipped() : new Missing(rec);
             if (meta.Size != rec.Size || meta.MtimeTicks != rec.MtimeTicks) return new Changed(rec);
             var request = new UploadRequest(abs, root.Name, rec.RelPath, RelativePaths.ClientOrMatter(rec.RelPath),
                 rec.Hash, rec.Size, rec.MtimeTicks, rec.RelPath[(rec.RelPath.LastIndexOf('/') + 1)..]);
             try
             {
-                return new Done(rec, await uploader.UploadAsync(request, ct));
+                return new Done(rec, await uploader.UploadAsync(request, ct).ConfigureAwait(false));
             }
             catch (UploadException e)
             {
@@ -526,6 +541,8 @@ public sealed class SyncEngine
         });
     }
 
+    private bool RootIsUp(WatchedRoot root) => fs.GetMeta(root.Path) is { Kind: FileKind.Directory };
+
     private static string Key(string root, string rel) => root + "\0" + rel;
     private double Epoch() => clock.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
     private void Notify() { Action? handler; lock (gate) handler = onUpdate; handler?.Invoke(); }
@@ -541,9 +558,9 @@ public sealed class SyncEngine
         while (next < items.Count && running.Count < limit) { var item = items[next++]; running.Add(Task.Run(() => work(item))); }
         while (running.Count > 0)
         {
-            var done = await Task.WhenAny(running);
+            var done = await Task.WhenAny(running).ConfigureAwait(false);
             running.Remove(done);
-            handle(await done);
+            handle(await done.ConfigureAwait(false));
             if (next < items.Count) { var item = items[next++]; running.Add(Task.Run(() => work(item))); }
         }
     }

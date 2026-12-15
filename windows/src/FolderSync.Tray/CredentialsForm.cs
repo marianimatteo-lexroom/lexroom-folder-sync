@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using FolderSync.Core;
 
 namespace FolderSync.Tray;
@@ -29,14 +30,12 @@ internal sealed class CredentialsForm : Form
         {
             try
             {
-                var changed = false;
-                if (endpoint.Text.Trim().Length > 0) changed |= settings.SetEndpoint(endpoint.Text);
-                if (token.Text.Trim().Length > 0) changed |= settings.SetToken(token.Text);
-                // A different server or token means everything is sent again, and a token block is lifted.
-                if (changed) engine.CredentialsChanged();
+                // A different server or token means everything is sent again, and a token block is lifted. The reset also
+                // happens when the token step fails after the endpoint was already saved.
+                CredentialsSaver.Save(settings, engine, endpoint.Text, token.Text);
                 Close();
             }
-            catch (Exception e) when (e is UploadException or ArgumentException or IOException)
+            catch (Exception e) when (e is UploadException or ArgumentException or IOException or CryptographicException or UnauthorizedAccessException)
             {
                 MessageBox.Show(this, e.Message, "Lexroom Folder Sync", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }

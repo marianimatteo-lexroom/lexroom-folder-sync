@@ -9,6 +9,8 @@ public sealed class ScanResult
     public bool Reachable { get; set; } = true;
     /// <summary>Sub folders that could not be listed; files beneath them must not be treated as deleted.</summary>
     public List<string> UnreadableFolders { get; } = new();
+    /// <summary>Entries that were listed but could not be stat-ed (a share dropping mid-scan); their state must be kept.</summary>
+    public List<string> Unstatable { get; } = new();
 }
 
 /// <summary>Walks a folder tree using stat and directory listings only. Symlinks and junctions are skipped.</summary>
@@ -26,6 +28,8 @@ public static class Scanner
             return result;
         }
         Walk(fs, start, subpath, filter, result);
+        // If the share dropped while walking, the listing above is not a statement about what exists.
+        if (fs.GetMeta(rootPath) is not { Kind: FileKind.Directory }) result.Reachable = false;
         return result;
     }
 
@@ -41,7 +45,7 @@ public static class Scanner
         {
             var path = dir.TrimEnd('/', '\\') + Path.DirectorySeparatorChar + name;
             var relPath = rel.Length == 0 ? name : rel + "/" + name;
-            if (fs.GetMeta(path) is not { } meta) continue;
+            if (fs.GetMeta(path) is not { } meta) { result.Unstatable.Add(relPath); continue; }
             switch (meta.Kind)
             {
                 case FileKind.Directory:

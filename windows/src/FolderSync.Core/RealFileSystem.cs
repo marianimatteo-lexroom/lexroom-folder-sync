@@ -14,14 +14,29 @@ public sealed class RealFileSystem : IFileSystem
             var info = new FileInfo(path);
             var attributes = info.Attributes;
             if ((int)attributes == -1) return null;
-            // LinkTarget is set for symlinks and junctions but not for cloud placeholders (OneDrive).
-            if (info.LinkTarget != null) return new FileMeta(FileKind.Symlink, 0, 0);
+            // LinkTarget is set for symlinks and junctions but not for cloud placeholders (OneDrive). Only look it up
+            // for reparse points: on a share it costs a round trip per entry.
+            if (attributes.HasFlag(FileAttributes.ReparsePoint) && info.LinkTarget != null) return new FileMeta(FileKind.Symlink, 0, 0);
             if (attributes.HasFlag(FileAttributes.Directory)) return new FileMeta(FileKind.Directory, 0, info.LastWriteTimeUtc.Ticks);
             return new FileMeta(FileKind.File, info.Length, info.LastWriteTimeUtc.Ticks);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return null;
+        }
+    }
+
+    /// <summary>True for a symbolic link or junction (not for cloud placeholders, which are regular files to the app).</summary>
+    public static bool IsLink(string path)
+    {
+        try
+        {
+            var info = new DirectoryInfo(path);
+            return info.Attributes.HasFlag(FileAttributes.ReparsePoint) && info.LinkTarget != null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
         }
     }
 

@@ -8,8 +8,8 @@ public class StateStoreTests
         using var s = new StateStore(":memory:");
         s.UpsertObserved("r", "Rossi/a.pdf", 5, 100, 1);
         s.UpsertObserved("r", "Verdi/copy.pdf", 5, 100, 1);
-        s.SetHash("r", "Rossi/a.pdf", "h", 2);
-        s.SetHash("r", "Verdi/copy.pdf", "h", 2);
+        s.SetHash("r", "Rossi/a.pdf", "h", 5, 100, 2);
+        s.SetHash("r", "Verdi/copy.pdf", "h", 5, 100, 2);
         s.MarkFileUploaded("r", "Rossi/a.pdf", "h", 3);
         Assert.Equal(FileStatus.Uploaded, s.File("r", "Rossi/a.pdf")!.Status);
         Assert.Equal(FileStatus.Pending, s.File("r", "Verdi/copy.pdf")!.Status);
@@ -21,7 +21,7 @@ public class StateStoreTests
     {
         using var s = new StateStore(":memory:");
         s.UpsertObserved("r", "a.pdf", 5, 100, 1);
-        s.SetHash("r", "a.pdf", "h", 2);
+        s.SetHash("r", "a.pdf", "h", 5, 100, 2);
         s.MarkUploadError("r", "a.pdf", "h", "boom", 1, 50, 3);
         Assert.Empty(s.FilesReadyToUpload(10, 10));
         Assert.Single(s.FilesReadyToUpload(60, 10));
@@ -37,9 +37,9 @@ public class StateStoreTests
     {
         using var s = new StateStore(":memory:");
         s.UpsertObserved("r", "a.pdf", 5, 100, 1);
-        s.SetHash("r", "a.pdf", "old", 2);
+        s.SetHash("r", "a.pdf", "old", 5, 100, 2);
         s.UpsertObserved("r", "a.pdf", 6, 101, 3);
-        s.SetHash("r", "a.pdf", "new", 4);
+        s.SetHash("r", "a.pdf", "new", 6, 101, 4);
         s.MarkFileUploaded("r", "a.pdf", "old", 5);
         Assert.Equal(FileStatus.Pending, s.File("r", "a.pdf")!.Status);
     }
@@ -83,10 +83,22 @@ public class StateStoreTests
     {
         using var s = new StateStore(":memory:");
         s.UpsertObserved("r", "a.pdf", 1, 1, 1);
-        s.SetHash("r", "a.pdf", "h", 1);
+        s.SetHash("r", "a.pdf", "h", 1, 1, 1);
         s.MarkFileUploaded("r", "a.pdf", "h", 1);
         s.ResetUploaded();
         Assert.Equal((1, 1, 0, 0), s.Counts());
         Assert.Equal("h", s.File("r", "a.pdf")!.Hash);
+    }
+
+    [Fact]
+    public void SetHashIgnoresARowThatChangedWhileItWasBeingHashed()
+    {
+        using var s = new StateStore(":memory:");
+        s.UpsertObserved("r", "a.pdf", 5, 100, 1);
+        s.UpsertObserved("r", "a.pdf", 9, 200, 2);        // the file changed while the old content was hashed
+        s.SetHash("r", "a.pdf", "hash-of-old-content", 5, 100, 3);
+        Assert.Null(s.File("r", "a.pdf")!.Hash);
+        s.SetHash("r", "a.pdf", "hash-of-new-content", 9, 200, 4);
+        Assert.Equal("hash-of-new-content", s.File("r", "a.pdf")!.Hash);
     }
 }

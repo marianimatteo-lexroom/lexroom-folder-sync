@@ -478,4 +478,149 @@ public class EngineTests
         Assert.Equal(before, rig.Dir.Snapshot());
         Assert.Empty(Directory.EnumerateFiles(rig.Data.Full("staging")));   // upload bodies are staged outside, and removed
     }
+
+    // A share that drops: listings may still succeed while stat calls fail. None of that is a deletion.
+
+    private static async Task<(Rig Rig, SyncEngine Engine, MockUploader Up)> SyncedRig(int files = 3)
+    {
+        var rig = new Rig();
+        for (var i = 0; i < files; i++) rig.Dir.Write($"Rossi/f{i}.pdf", "content " + i);
+        var up = new MockUploader();
+        var engine = rig.Engine(up);
+        await engine.RunUntilSettledAsync();
+        Assert.Equal(files, engine.Stats().Uploaded);
+        return (rig, engine, up);
+    }
+
+    /// <summary>Stat works for the root exactly once (the scan starts), then everything fails: the share dropped mid-walk.</summary>
+    private static Func<string, bool> ShareDropsAfterFirstRootStat(Rig rig)
+    {
+        var rootStats = 0;
+        return p => p == rig.Root.Path ? Interlocked.Increment(ref rootStats) > 1 : true;
+    }
+
+    [Fact]
+    public async Task AShareThatDropsMidScanDoesNotPruneUploadedRowsOrCauseReuploads()
+    {
+        var (rig, engine, up) = await SyncedRig();
+        using var _ = rig;
+        rig.Fs.DenyMeta = ShareDropsAfterFirstRootStat(rig);
+        await engine.ScanAllAsync();   // the listing succeeds, every child stat fails, the root is gone when re-checked
+        var s = engine.Stats();
+        Assert.Equal((3, 3), (s.Indexed, s.Uploaded));
+        Assert.Equal(new[] { "Clienti" }, s.UnreachableRoots);
+
+        rig.Fs.DenyMeta = _ => false;   // the share comes back
+        await engine.RunUntilSettledAsync();
+        Assert.Equal(3, up.Calls);       // nothing was forgotten, so nothing is re-sent
+        Assert.Empty(engine.Stats().UnreachableRoots);
+    }
+
+    [Fact]
+    public async Task EntriesThatCannotBeStatedAreKeptEvenWhenTheRootIsStillThere()
+    {
+        var (rig, engine, up) = await SyncedRig();
+        using var _ = rig;
+        rig.Fs.DenyMeta = p => p.EndsWith("f1.pdf", StringComparison.Ordinal);
+        var scan = Scanner.Scan(rig.Fs, rig.Root.Path, "", new FileFilter());
+        Assert.Equal(new[] { "Rossi/f1.pdf" }, scan.Unstatable);
+        Assert.True(scan.Reachable);
+
+        await engine.ScanAllAsync();
+        Assert.Equal(3, engine.Stats().Indexed);
+
+        rig.Fs.DenyMeta = p => p != rig.Root.Path && p.EndsWith("Rossi", StringComparison.Ordinal);   // a whole folder cannot be stat-ed
+        await engine.ScanAllAsync();
+        Assert.Equal(3, engine.Stats().Indexed);
+
+        rig.Fs.DenyMeta = _ => false;
+        await engine.RunUntilSettledAsync();
+        Assert.Equal(3, up.Calls);
+    }
+
+    [Fact]
+    public async Task AFileThatIsReallyGoneIsStillPrunedWhileTheRootIsUp()
+    {
+        var (rig, engine, _) = await SyncedRig();
+        using var rigScope = rig;
+        File.Delete(rig.Dir.Full("Rossi/f1.pdf"));
+        await engine.ScanAllAsync();
+        Assert.Equal(2, engine.Stats().Indexed);
+    }
+
+    [Fact]
+    public async Task TheHashStepDoesNotForgetFilesWhenTheRootIsUnreachable()
+    {
+        using var rig = new Rig();
+        rig.Dir.Write("Rossi/a.pdf", "a");
+        rig.Dir.Write("Rossi/b.pdf", "b");
+        var up = new MockUploader();
+        var engine = rig.Engine(up);
+        await engine.ScanAllAsync();           // two rows without a hash yet
+
+        rig.Fs.DenyMeta = _ => true;            // share offline
+        await engine.ProcessAsync();
+        Assert.Equal((2, 0), (engine.Stats().Indexed, up.Calls));
+
+        rig.Fs.DenyMeta = _ => false;
+        File.Delete(rig.Dir.Full("Rossi/a.pdf"));   // really deleted, root reachable: forgotten
+        await engine.ProcessAsync();
+        Assert.Equal(1, engine.Stats().Indexed);
+        Assert.Equal(new[] { "Rossi/b.pdf" }, up.Names);
+    }
+
+    [Fact]
+    public async Task TheUploadStepDoesNotForgetFilesWhenTheRootIsUnreachable()
+    {
+        var (rig, engine, up) = await SyncedRig(2);
+        using var _ = rig;
+        engine.CredentialsChanged();            // everything pending again, hashes kept
+        rig.Fs.DenyMeta = p => true;
+        await engine.ProcessAsync();
+        var s = engine.Stats();
+        Assert.Equal((2, 2, 2), (s.Indexed, s.Pending, up.Calls));
+
+        rig.Fs.DenyMeta = p => false;
+        File.Delete(rig.Dir.Full("Rossi/f0.pdf"));
+        await engine.ProcessAsync();
+        s = engine.Stats();
+        Assert.Equal((1, 3), (s.Indexed, up.Calls));
+    }
+
+    [Fact]
+    public async Task AWatcherDeleteEventDoesNotForgetFilesWhenTheRootDropsDuringHandling()
+    {
+        var (rig, engine, _) = await SyncedRig();
+        using var _ = rig;
+        rig.Fs.DenyMeta = ShareDropsAfterFirstRootStat(rig);   // root check at the top passes, then the share is gone
+        await engine.HandleChangesAsync("r1", new[] { rig.Dir.Full("Rossi/f0.pdf") });
+        Assert.Equal(3, engine.Stats().Indexed);
+    }
+
+    [Fact]
+    public void StoppingTheEngineDoesNotNeedTheCallersSynchronizationContext()
+    {
+        using var rig = new Rig();
+        var engine = new SyncEngine(rig.Config, rig.Store, new MockUploader(), rig.Fs, new SystemClock());
+        engine.SetRoots(new[] { rig.Root });
+        var finished = false;
+#pragma warning disable xUnit1031   // deliberately blocking: this is what the UI thread does on Quit
+        var thread = new Thread(() =>
+        {
+            // Like the WinForms UI thread: a context that never runs what is posted to it while the thread waits.
+            SynchronizationContext.SetSynchronizationContext(new NeverRunsContext());
+            engine.Start();
+            finished = engine.StopAsync().Wait(TimeSpan.FromSeconds(3));
+        });
+#pragma warning restore xUnit1031
+        thread.Start();
+        thread.Join();
+        Assert.True(finished, "Quit would hang: StopAsync continued on the caller's context");
+    }
+
+    private sealed class NeverRunsContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state) { }
+        public override void Send(SendOrPostCallback d, object? state) { }
+    }
 }

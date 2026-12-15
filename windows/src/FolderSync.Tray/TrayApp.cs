@@ -89,7 +89,7 @@ internal sealed class TrayApp : ApplicationContext
         refreshTimer.Stop();
         icon.Visible = false;
         watchers.Dispose();
-        engine.StopAsync().Wait(TimeSpan.FromSeconds(5));
+        Task.Run(() => engine.StopAsync()).Wait(TimeSpan.FromSeconds(5));   // off the UI thread: the UI is blocked while waiting
         store.Dispose();
         ExitThread();
     }

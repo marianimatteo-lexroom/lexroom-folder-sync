@@ -60,6 +60,7 @@ public sealed class SettingsStore
     {
         token = token.Trim();
         if (token.Length == 0) throw new ArgumentException("Token is empty");
+        if (!HttpUploader.IsValidToken(token)) throw new ArgumentException("The token contains characters that cannot be sent in an HTTP header (spaces, line breaks or non-ASCII characters). Paste it again.");
         lock (gate)
         {
             if (secrets.Load() == token) return false;
@@ -76,6 +77,8 @@ public sealed class SettingsStore
         string full;
         try { full = Path.GetFullPath(path); } catch (Exception) { return "That is not a valid path."; }
         if (!Directory.Exists(full)) return "That folder cannot be reached.";
+        if (RealFileSystem.IsLink(full))
+            return "That folder is a shortcut (symbolic link or junction), which the app does not follow. Choose the folder it points to.";
         if (PathUtil.IsSameOrInside(DataDirectory, full))
             return "That folder contains the app's own data folder (" + DataDirectory + "). Choose a folder that does not.";
         lock (gate)

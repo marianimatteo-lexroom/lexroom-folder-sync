@@ -44,9 +44,11 @@ public sealed class StateStore : IDisposable
             last_error=NULL, attempts=0, next_attempt_at=0, updated_at=$now
         """, ("$root", root), ("$rel", rel), ("$size", size), ("$mtime", mtimeTicks), ("$now", now));
 
-    public void SetHash(string root, string rel, string hash, double now) =>
-        Run("UPDATE files SET hash=$hash, updated_at=$now WHERE root_id=$root AND rel_path=$rel",
-            ("$root", root), ("$rel", rel), ("$hash", hash), ("$now", now));
+    /// <summary>Stores a hash only if the row still describes the file that was hashed (same size and mtime);
+    /// a change observed while hashing must not get the old content's hash.</summary>
+    public void SetHash(string root, string rel, string hash, long size, long mtimeTicks, double now) =>
+        Run("UPDATE files SET hash=$hash, updated_at=$now WHERE root_id=$root AND rel_path=$rel AND size=$size AND mtime=$mtime",
+            ("$root", root), ("$rel", rel), ("$hash", hash), ("$size", size), ("$mtime", mtimeTicks), ("$now", now));
 
     /// <summary>Marks one path as uploaded, provided it still has the hash that was sent (a change in between resets it).</summary>
     public void MarkFileUploaded(string root, string rel, string hash, double now) =>

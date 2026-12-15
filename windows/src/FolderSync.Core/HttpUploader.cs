@@ -49,6 +49,7 @@ public sealed class HttpUploader : IUploader
         var url = IngestEndpoint.IngestUri(endpoint());
         var bearer = token();
         if (string.IsNullOrEmpty(bearer)) throw new UploadException(UploadErrorKind.NotConfigured, "API token is not set. Open Set endpoint/token.");
+        if (!IsValidToken(bearer)) throw new UploadException(UploadErrorKind.NotConfigured, InvalidTokenMessage);
 
         var fields = new List<(string, string)>
         {
@@ -57,18 +58,22 @@ public sealed class HttpUploader : IUploader
         };
         if (r.ClientOrMatter != null) fields.Add(("client_or_matter", r.ClientOrMatter));
 
-        var (body, boundary) = await Stage(fields, r, cancellationToken);
+        var (body, boundary) = await Stage(fields, r, cancellationToken).ConfigureAwait(false);
         await using (body)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StreamContent(body) };
             request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse("multipart/form-data; boundary=" + boundary);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
-            request.Headers.Add("Idempotency-Key", r.Sha256);
             try
             {
-                using var response = await http.SendAsync(request, cancellationToken);
-                var text = await response.Content.ReadAsStringAsync(cancellationToken);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                request.Headers.Add("Idempotency-Key", r.Sha256);
+                using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 return Interpret((int)response.StatusCode, text);
+            }
+            catch (FormatException)
+            {
+                throw new UploadException(UploadErrorKind.NotConfigured, InvalidTokenMessage);
             }
             catch (HttpRequestException e)
             {
@@ -97,22 +102,27 @@ public sealed class HttpUploader : IUploader
             staging = fs.CreateStagingFile();
             var boundary = "lexroom-" + Guid.NewGuid().ToString("N");
             foreach (var (name, value) in fields)
-                await Write(staging, $"--{boundary}\r\nContent-Disposition: form-data; name=\"{Sanitize(name)}\"\r\n\r\n{value}\r\n", ct);
+                await Write(staging, $"--{boundary}\r\nContent-Disposition: form-data; name=\"{Sanitize(name)}\"\r\n\r\n{value}\r\n", ct).ConfigureAwait(false);
             await Write(staging, $"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{Sanitize(r.Filename)}\"\r\n"
-                + $"Content-Type: {MimeType(r.Filename)}\r\n\r\n", ct);
-            await using (var source = fs.OpenRead(r.AbsolutePath))
-                await source.CopyToAsync(staging, 1 << 20, ct);
-            await Write(staging, $"\r\n--{boundary}--\r\n", ct);
-            await staging.FlushAsync(ct);
+                + $"Content-Type: {MimeType(r.Filename)}\r\n\r\n", ct).ConfigureAwait(false);
+            Stream sourceStream;
+            try { sourceStream = fs.OpenRead(r.AbsolutePath); }
+            catch (UnauthorizedAccessException e)
+            {
+                // Only an access error on the source file is permanent; one on the staging file is a local, transient problem.
+                throw new UploadException(UploadErrorKind.Permanent, "Cannot read file: access denied", e);
+            }
+            await using (sourceStream.ConfigureAwait(false))
+                await sourceStream.CopyToAsync(staging, 1 << 20, ct).ConfigureAwait(false);
+            // The hash was computed earlier: a file edited while it was copied must not be sent under that hash.
+            if (fs.GetMeta(r.AbsolutePath) is not { Kind: FileKind.File } after || after.Size != r.Size || after.MtimeTicks != r.MtimeTicks)
+                throw new UploadException(UploadErrorKind.Transient, "File changed while it was being read; it will be retried");
+            await Write(staging, $"\r\n--{boundary}--\r\n", ct).ConfigureAwait(false);
+            await staging.FlushAsync(ct).ConfigureAwait(false);
             staging.Position = 0;
             return (staging, boundary);
         }
-        catch (UnauthorizedAccessException e)
-        {
-            staging?.Dispose();
-            throw new UploadException(UploadErrorKind.Permanent, "Cannot read file: access denied", e);
-        }
-        catch (Exception e) when (e is IOException or NotSupportedException)
+        catch (Exception e) when (e is IOException or NotSupportedException or UnauthorizedAccessException)
         {
             staging?.Dispose();
             throw new UploadException(UploadErrorKind.Transient, "Cannot stage upload (disk full or I/O error): " + e.Message, e);
@@ -123,6 +133,11 @@ public sealed class HttpUploader : IUploader
             throw;
         }
     }
+
+    private const string InvalidTokenMessage = "API token contains characters that cannot be sent in an HTTP header. Set the token again.";
+
+    /// <summary>Visible ASCII only (no spaces, control characters or non-ASCII): what a Bearer token may contain in a header.</summary>
+    public static bool IsValidToken(string token) => token.Length > 0 && token.All(c => c is >= '!' and <= '~');
 
     private static Task Write(Stream s, string text, CancellationToken ct) => s.WriteAsync(Encoding.UTF8.GetBytes(text), ct).AsTask();
 

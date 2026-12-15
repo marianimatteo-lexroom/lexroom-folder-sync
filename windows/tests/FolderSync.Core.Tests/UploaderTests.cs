@@ -25,9 +25,10 @@ public class UploaderTests
 {
     private const string Token = "placeholder-token-123";
 
+    // Size and mtime come from the real file, as the engine takes them from its record: the uploader re-checks them.
     private static UploadRequest Request(string abs, string rel = "Rossi vs Bianchi/Atti/citazione.pdf", string content = "contenuto") => new(
-        abs, "Clienti", rel, RelativePaths.ClientOrMatter(rel), Sha256Hasher.Hex(Encoding.UTF8.GetBytes(content)), Encoding.UTF8.GetByteCount(content),
-        new DateTime(2026, 3, 4, 5, 6, 7, 890, DateTimeKind.Utc).Ticks, rel[(rel.LastIndexOf('/') + 1)..]);
+        abs, "Clienti", rel, RelativePaths.ClientOrMatter(rel), Sha256Hasher.Hex(Encoding.UTF8.GetBytes(content)), new FileInfo(abs).Length,
+        File.GetLastWriteTimeUtc(abs).Ticks, rel[(rel.LastIndexOf('/') + 1)..]);
 
     private static string Field(string body, string name)
     {
@@ -41,6 +42,7 @@ public class UploaderTests
     {
         using var rig = new Rig();
         var path = rig.Dir.Write("citazione.pdf", "contenuto");
+        File.SetLastWriteTimeUtc(path, new DateTime(2026, 3, 4, 5, 6, 7, 890, DateTimeKind.Utc));
         var handler = new StubHandler(201, """{"status":"created","id":"abc"}""");
         var up = new HttpUploader(() => "https://api.example.com/", () => Token, rig.Fs, handler);
         var req = Request(path);
@@ -158,7 +160,10 @@ public class UploaderTests
     {
         using var rig = new Rig();
         var up = new HttpUploader(() => "https://api.example.com", () => Token, rig.Fs, new StubHandler(201, "{}"));
-        var e = await Assert.ThrowsAsync<UploadException>(() => up.UploadAsync(Request(rig.Dir.Full("gone.pdf"), "gone.pdf"), default));
+        var gone = rig.Dir.Write("gone.pdf", "contenuto");
+        var request = Request(gone, "gone.pdf");
+        File.Delete(gone);
+        var e = await Assert.ThrowsAsync<UploadException>(() => up.UploadAsync(request, default));
         Assert.Equal(UploadErrorKind.Transient, e.Kind);
     }
 
@@ -184,5 +189,61 @@ public class UploaderTests
         Assert.Equal("message/rfc822", HttpUploader.MimeType("m.eml"));
         Assert.Equal("image/tiff", HttpUploader.MimeType("s.tif"));
         Assert.Equal("application/octet-stream", HttpUploader.MimeType("x.bin"));
+    }
+
+    private static HttpUploader Uploader(Rig rig, StubHandler handler, string token = Token) =>
+        new(() => "https://api.example.com", () => token, rig.Fs, handler);
+
+    [Fact]
+    public async Task AFileEditedWhileItWasCopiedIsNeverSentUnderTheOldHash()
+    {
+        using var rig = new Rig();
+        var path = rig.Dir.Write("a.pdf", "contenuto");
+        var request = Request(path, "a.pdf");
+        var handler = new StubHandler(201, "{}");
+        rig.Fs.OnOpenRead = p => { File.AppendAllText(p, " edited"); File.SetLastWriteTimeUtc(p, DateTime.UtcNow.AddMinutes(5)); };
+        var e = await Assert.ThrowsAsync<UploadException>(() => Uploader(rig, handler).UploadAsync(request, default));
+        Assert.Equal(UploadErrorKind.Transient, e.Kind);
+        Assert.Contains("changed", e.Message);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task AccessDeniedOnTheSourceFileIsPermanentButOnTheStagingFileItIsTransient()
+    {
+        using var rig = new Rig();
+        var path = rig.Dir.Write("a.pdf", "contenuto");
+        var request = Request(path, "a.pdf");
+        var handler = new StubHandler(201, "{}");
+
+        rig.Fs.OnOpenRead = _ => throw new UnauthorizedAccessException("denied");
+        var source = await Assert.ThrowsAsync<UploadException>(() => Uploader(rig, handler).UploadAsync(request, default));
+        Assert.Equal(UploadErrorKind.Permanent, source.Kind);
+
+        rig.Fs.OnOpenRead = null;
+        rig.Fs.StagingOverride = () => throw new UnauthorizedAccessException("staging folder is not writable");
+        var staging = await Assert.ThrowsAsync<UploadException>(() => Uploader(rig, handler).UploadAsync(request, default));
+        Assert.Equal(UploadErrorKind.Transient, staging.Kind);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("abc\ndef"), InlineData("abc def"), InlineData("t\u00f6ken"), InlineData("abc\r"), InlineData("tab\tbed")]
+    public async Task ATokenThatCannotBeSentInAHeaderIsATokenErrorNotATransientOne(string token)
+    {
+        using var rig = new Rig();
+        var path = rig.Dir.Write("a.pdf", "contenuto");
+        var handler = new StubHandler(201, "{}");
+        var e = await Assert.ThrowsAsync<UploadException>(() => Uploader(rig, handler, token).UploadAsync(Request(path, "a.pdf"), default));
+        Assert.Equal(UploadErrorKind.NotConfigured, e.Kind);
+        Assert.Empty(handler.Requests);
+        Assert.False(HttpUploader.IsValidToken(token));
+    }
+
+    [Fact]
+    public void NormalTokensAreValid()
+    {
+        Assert.True(HttpUploader.IsValidToken("demo-token-placeholder"));
+        Assert.True(HttpUploader.IsValidToken("eyJhbGciOi.J9_x-y+z/w=="));
     }
 }

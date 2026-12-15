@@ -59,8 +59,20 @@ public class PassthroughFileSystem : IFileSystem
 public sealed class FuncFileSystem : PassthroughFileSystem
 {
     public Func<string, bool> DenyListing { get; set; } = _ => false;
+    /// <summary>Makes stat fail for a path (a share that drops, an I/O error): the entry still exists as far as the listing says.</summary>
+    public Func<string, bool> DenyMeta { get; set; } = _ => false;
     public Func<Stream?> StagingOverride { get; set; } = () => null;
+    /// <summary>Runs after a watched file is opened for reading; may throw or modify the file.</summary>
+    public Action<string>? OnOpenRead { get; set; }
     public FuncFileSystem(string staging) : base(staging) { }
+    public override FileMeta? GetMeta(string path) => DenyMeta(path) ? null : base.GetMeta(path);
+    public override Stream OpenRead(string path)
+    {
+        var stream = base.OpenRead(path);
+        try { OnOpenRead?.Invoke(path); }
+        catch { stream.Dispose(); throw; }
+        return stream;
+    }
     public override IReadOnlyList<string>? ListNames(string directory) => DenyListing(directory) ? null : base.ListNames(directory);
     public override Stream CreateStagingFile() => StagingOverride() ?? base.CreateStagingFile();
 }
