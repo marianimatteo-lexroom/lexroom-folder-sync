@@ -50,6 +50,8 @@ On Linux the `LexroomFolderSync` target compiles to a stub that prints a message
 
 ## Mock server
 
+Requires Python 3.9+ (the Command Line Tools python3 works). Tested on 3.9 and 3.12.
+
 ```bash
 cd mock-server
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt

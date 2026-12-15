@@ -21,6 +21,7 @@ import threading
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -47,7 +48,7 @@ def _save_index(index: dict) -> None:
     tmp.replace(INDEX_PATH)
 
 
-def require_token(authorization: str | None = Header(default=None)) -> None:
+def require_token(authorization: Optional[str] = Header(default=None)) -> None:
     expected = os.environ.get("LEXROOM_MOCK_TOKEN")
     if not expected:
         raise HTTPException(500, "server misconfigured: LEXROOM_MOCK_TOKEN is not set")
@@ -70,8 +71,8 @@ async def ingest(
     original_filename: str = Form(...),
     size: int = Form(...),
     mtime: str = Form(...),
-    client_or_matter: str | None = Form(default=None),
-    idempotency_key: str | None = Header(default=None),
+    client_or_matter: Optional[str] = Form(default=None),
+    idempotency_key: Optional[str] = Header(default=None),
 ):
     sha256 = sha256.lower()
     attempt_key = f"{sha256}|{root_folder}|{relative_path}"
