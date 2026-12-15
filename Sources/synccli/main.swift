@@ -10,7 +10,7 @@ func usage() -> Never {
     print("""
     usage: synccli --root PATH [--root PATH ...] --endpoint URL [options]
       --token-env VAR    env var holding the API token (default LEXROOM_API_TOKEN)
-      --state PATH       SQLite state file (default ./synccli-state.sqlite)
+      --state PATH       SQLite state file (default <app support>/synccli/state.sqlite; must be outside every --root)
       --poll SECONDS     rescan interval in watch mode (default 300)
       --stability SEC    seconds a file must be unchanged before upload (default 5)
       --once             scan, upload until settled, print stats, exit
@@ -21,7 +21,7 @@ func usage() -> Never {
 var roots: [String] = []
 var endpoint = ""
 var tokenEnv = "LEXROOM_API_TOKEN"
-var statePath = "./synccli-state.sqlite"
+var statePath: String?
 var poll: Double = 300
 var stability: Double = 5
 var once = false
@@ -40,6 +40,32 @@ while let a = args.next() {
     }
 }
 guard !roots.isEmpty, !endpoint.isEmpty else { usage() }
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("error: \(message)\n".utf8))
+    exit(2)
+}
+
+func resolved(_ path: String) -> String {
+    let url = URL(fileURLWithPath: path).standardizedFileURL
+    return url.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent).path
+}
+
+let stateFile: String
+if let statePath {
+    stateFile = resolved(statePath)
+} else {
+    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory
+    let dir = support.appendingPathComponent("synccli", isDirectory: true)
+    stateFile = resolved(dir.appendingPathComponent("state.sqlite").path)
+}
+for root in roots {
+    let r = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath().path
+    if stateFile == r || stateFile.hasPrefix(r == "/" ? "/" : r + "/") {
+        fail("--state \(stateFile) is inside watched folder \(r); choose a path outside every --root")
+    }
+}
+
 guard let token = ProcessInfo.processInfo.environment[tokenEnv], !token.isEmpty else {
     FileHandle.standardError.write(Data("error: environment variable \(tokenEnv) is not set\n".utf8))
     exit(2)
@@ -52,8 +78,9 @@ func describe(_ s: SyncStats) -> String {
 }
 
 do {
-    let store = try StateStore(path: statePath)
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("synccli-upload")
+    let store = try StateStore(path: stateFile)
+    let stateKey = String(SHA256Hasher.hex(of: Array(stateFile.utf8)).prefix(8))
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("synccli-upload-\(stateKey)")
     let endpointValue = endpoint, tokenValue = token
     let uploader = HTTPUploader(endpoint: { endpointValue }, token: { tokenValue }, tempDirectory: tmp)
     var config = SyncConfig()

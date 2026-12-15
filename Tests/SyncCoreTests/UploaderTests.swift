@@ -34,4 +34,16 @@ final class UploaderTests: XCTestCase {
         XCTAssertTrue(text.contains("name=\"client_or_matter\"\r\n\r\nRossi"))
         XCTAssertTrue(text.contains("filename=\"doc.pdf\"\r\nContent-Type: application/pdf\r\n\r\nPDFDATA\r\n--\(boundary)--"))
     }
+
+    func testInitPurgesOrphanedStagedBodies() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory() + "stage-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let orphan = tmp.appendingPathComponent("A.multipart"), other = tmp.appendingPathComponent("keep.txt")
+        try Data("x".utf8).write(to: orphan); try Data("x".utf8).write(to: other)
+        _ = HTTPUploader(endpoint: { nil }, token: { nil }, tempDirectory: tmp)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
+    }
 }
+

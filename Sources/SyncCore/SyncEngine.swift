@@ -58,8 +58,10 @@ public actor SyncEngine {
     // MARK: - Control
 
     public func setRoots(_ newRoots: [WatchedRoot]) {
-        roots = Dictionary(uniqueKeysWithValues: newRoots.map { ($0.id, $0) })
-        nextScan = .distantPast
+        let updated = Dictionary(uniqueKeysWithValues: newRoots.map { ($0.id, $0) })
+        let changed = updated.mapValues(\.path) != roots.mapValues(\.path)
+        roots = updated
+        if changed { nextScan = .distantPast }
     }
 
     public func removeRoot(_ id: String) {
@@ -71,6 +73,7 @@ public actor SyncEngine {
     }
 
     public func setRescanInterval(_ seconds: TimeInterval) { config.rescanInterval = max(10, seconds) }
+    func isScanDue() -> Bool { now() >= nextScan }
     public func setOnUpdate(_ handler: (@Sendable () -> Void)?) { onUpdate = handler }
     public func pause() { paused = true; notify() }
     public func resume() { paused = false; notify() }
@@ -179,6 +182,7 @@ public actor SyncEngine {
 
     /// Returns false when the folder could not be listed (nothing is pruned in that case).
     private func apply(_ result: ScanResult, root: WatchedRoot, subpath: String) -> Bool {
+        guard roots[root.id] != nil else { return false }
         guard result.reachable else {
             if unreachable.insert(root.id).inserted { log("folder unavailable: \(root.name)") }
             return false
@@ -195,6 +199,7 @@ public actor SyncEngine {
     }
 
     private func observe(root: WatchedRoot, rel: String, size: Int64, mtime: Double) {
+        guard roots[root.id] != nil else { return }
         if let rec = try? store.file(root: root.id, rel: rel), rec.size == size, rec.mtime == mtime { return }
         try? store.upsertObserved(root: root.id, rel: rel, size: size, mtime: mtime, now: now().timeIntervalSince1970)
         seen[key(root.id, rel)] = Observation(size: size, mtime: mtime, firstSeen: now())

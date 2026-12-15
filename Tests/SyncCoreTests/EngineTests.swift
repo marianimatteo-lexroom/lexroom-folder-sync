@@ -179,6 +179,34 @@ final class EngineTests: XCTestCase {
         XCTAssertLessThanOrEqual(up.maxInFlight, 3)
         XCTAssertGreaterThanOrEqual(up.maxInFlight, 2)
     }
+
+    func testSetRootsWithSameRootsDoesNotForceRescan() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "a")
+        let (engine, _) = try await makeEngine(dir, uploader: MockUploader())
+        await engine.scanAll()
+        let dueAfterScan = await engine.isScanDue()
+        XCTAssertFalse(dueAfterScan)
+        await engine.setRoots([WatchedRoot(id: "r1", name: "Renamed", path: dir.path)])
+        let dueAfterSame = await engine.isScanDue()
+        XCTAssertFalse(dueAfterSame, "same ids and paths must not reset the scan schedule")
+        await engine.setRoots([WatchedRoot(id: "r1", name: "Clienti", path: dir.path), WatchedRoot(id: "r2", name: "Other", path: dir.path + "-other")])
+        let dueAfterChange = await engine.isScanDue()
+        XCTAssertTrue(dueAfterChange)
+    }
+
+    func testRemoveRootDuringScanDoesNotReinsertRows() async throws {
+        let dir = try TestDir()
+        for i in 0..<3000 { try dir.write("Rossi/\(i % 30)/f\(i).pdf", "x\(i)") }
+        let (engine, _) = try await makeEngine(dir, uploader: MockUploader())
+        let scan = Task { await engine.scanAll() }
+        try await Task.sleep(nanoseconds: 2_000_000)
+        await engine.removeRoot("r1")
+        await scan.value
+        let s = await engine.stats()
+        XCTAssertEqual(s.indexed, 0)
+        XCTAssertEqual(s.pending, 0)
+    }
 }
 
 final class Clock: @unchecked Sendable {

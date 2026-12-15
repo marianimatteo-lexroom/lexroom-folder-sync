@@ -37,6 +37,15 @@ public final class HTTPUploader: Uploading, @unchecked Sendable {
         config.timeoutIntervalForResource = 3600
         session = URLSession(configuration: config)
         try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        Self.purgeStagedBodies(in: tempDirectory)
+    }
+
+    /// Staged multipart copies are normally removed after each upload; this clears leftovers from a quit or crash.
+    static func purgeStagedBodies(in directory: URL) {
+        let fm = FileManager.default
+        for url in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] where url.pathExtension == "multipart" {
+            try? fm.removeItem(at: url)
+        }
     }
 
     public func upload(_ r: UploadRequest) async throws -> UploadOutcome {
