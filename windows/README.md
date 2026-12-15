@@ -21,8 +21,8 @@ Core: `FileFilter` (what is synced), `Scanner` (directory walk), `StateStore` (S
 
 ## How a file flows
 
-1. **Scan.** A full scan runs at start, when folders change and every **5 minutes** (a fixed constant, `SyncConfig.RescanInterval`; not a setting). `FileSystemWatcher` events (batched for 1 s) re-check single paths and re-scan folders. Watchers miss events on network shares and overflow on bulk copies, so the periodic full rescan is the safety net; a failed or broken watcher is restarted (every minute and on *Rescan now*).
-2. **Diff.** New or changed files (different size or mtime than the database) become `pending`. Files that disappeared are dropped from the database, never from disk. A folder that cannot be listed (an unreadable sub-folder) never causes its indexed files to be pruned, and a root that is unreachable (share offline) prunes nothing.
+1. **Scan.** A full scan runs at start, when folders change and every **5 minutes** (a fixed constant, `SyncConfig.RescanInterval`; not a setting). `FileSystemWatcher` events (batched for 1 s) re-check single paths and re-scan folders. Watchers miss events on network shares and overflow on bulk copies, so the periodic full rescan is the safety net; a failed or broken watcher is restarted (every minute and on *Rescan now*), in the background, so an offline share never blocks the UI; a full rescan is requested only when a watcher recovers.
+2. **Diff.** New or changed files (different size or mtime than the database) become `pending`. Files that disappeared are dropped from the database, never from disk. A folder that cannot be listed (an unreadable sub-folder) and an entry that was listed but cannot be stat-ed never cause their indexed files to be pruned, and a root that is unreachable (share offline) prunes nothing. A scan re-checks the root after walking it, so a share that drops mid-scan is treated as offline rather than empty; the hash step, the upload step and watcher delete events also leave files alone while their root is unreachable.
 3. **Stability.** A file is hashed only after its size and mtime have been unchanged for 5 seconds, and re-checked after hashing. A file still being copied is not uploaded half-written.
 4. **Per-path upload (decision A).** Every (folder, relative path) is uploaded with its own metadata. Only an unchanged path (same hash, size, mtime) is skipped. A copy, rename or move is a new path and is sent; the server stores the bytes once and records each path as a source. The SHA-256 is also the `Idempotency-Key`.
 5. **Upload.** Multipart POST to `{endpoint}/v1/ingest` with `Authorization: Bearer <token>`, 2-3 parallel workers (hard cap 3). The body (fields `file, sha256, relative_path, root_folder, client_or_matter, original_filename, size, mtime`) is staged in a temporary file in the app data folder so it is sent with a known length. The folder path travels as metadata (`root_folder` is the watched folder's name, `relative_path` is `/` separated from that folder, `client_or_matter` is its first level).
@@ -35,7 +35,7 @@ File types: `pdf docx doc eml msg jpg jpeg png tiff tif heic`. Skipped: any name
 
 ## Tray menu
 
-Status lines (state, `Indexed / Pending / Uploaded / Errors`, last sync), then: **Pause / Resume**, **Rescan now**, **Choose folders...** (add a local or mapped-drive folder with the folder picker, or type a UNC path with *Add network path...*; remove), **Set endpoint/token...**, **Quit**. The icon shows a warning when uploads are blocked or files failed. The token is stored encrypted with DPAPI (current user) in `%LOCALAPPDATA%\LexroomFolderSync\token.dat`, is never shown again after saving (leave the field blank to keep it), and is never logged. Plain `http://` is accepted only for `localhost`/`127.0.0.1`; everything else must be `https://`.
+Status lines (state, `Indexed / Pending / Uploaded / Errors`, last sync), then: **Pause / Resume**, **Rescan now**, **Choose folders...** (add a local or mapped-drive folder with the folder picker, or type a UNC path with *Add network path...*; remove), **Set endpoint/token...**, **Quit**. The icon shows a warning when uploads are blocked or files failed. The token is stored encrypted with DPAPI (current user) in `%LOCALAPPDATA%\LexroomFolderSync\token.dat`, is never shown again after saving (leave the field blank to keep it), and is never logged. Plain `http://` is accepted only for `localhost`/`127.0.0.1`; everything else must be `https://`. A token must be visible ASCII (no spaces or line breaks). A symbolic link or junction cannot be chosen as a watched folder.
 
 ## Build, test and run
 
@@ -45,7 +45,7 @@ Requires the .NET 8 SDK.
 # Linux, macOS or Windows
 cd windows
 dotnet build                                   # Core, CLI, tests and the tray app
-dotnet test tests/FolderSync.Core.Tests        # 125 test cases, no Windows needed
+dotnet test tests/FolderSync.Core.Tests        # 148 test cases, no Windows needed
 ```
 
 The tray project sets `EnableWindowsTargeting`, so it also compiles on Linux and macOS (this was tried: it builds and cross-publishes). It can only run on Windows.

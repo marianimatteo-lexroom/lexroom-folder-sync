@@ -26,11 +26,40 @@ A light Windows counterpart of the macOS app (branch `cursor/folder-sync-prototy
 - The state DB is outside the watched folders (`%LOCALAPPDATA%`); adding a folder that contains it is refused (also enforced by the CLI for `--state`).
 - Path-prefix queries are done in SQL with exact matching: `A` never matches `A-b`, `AA`, `A%` or `A_` (covered by tests).
 
+### Round-1 review fixes
+
+Blocking:
+
+1. **A share that drops mid-scan no longer prunes state.** The scanner records entries that were listed but cannot be stat-ed (`Unstatable`) and re-stats the root after walking it (`Reachable=false` if it is no longer a directory). `Apply` skips pruning paths equal to or under an unstatable entry. The hash step, the "missing" upload result and watcher delete events only forget a file when the root is still a reachable directory (checked once per root per batch). Tests: share drops after the first root stat (nothing pruned, nothing re-sent when it returns), unstatable file/folder with the root up, hash step, upload step and watcher delete with the root down, and a genuinely deleted file is still pruned.
+2. **The tray UI no longer freezes with an offline share.** `WatcherHub.SetRoots`/`Refresh` return immediately; watchers are built on the thread pool, outside the hub lock, and swapped in under the lock only if still wanted. The watcher factory is injectable for tests. Tests: a 1.5 s watcher constructor does not block the caller.
+
+Cheap fixes:
+
+- A watcher that fails to start no longer requests a rescan every minute; `ScanSoon()` is called only when a watcher recovers (or on a watcher error event). Test: repeated failed refreshes request nothing, recovery requests once.
+- Quit no longer hangs: Core awaits use `ConfigureAwait(false)` and the tray runs `StopAsync` via `Task.Run`. Test: `StopAsync().Wait()` completes on a thread whose synchronization context never runs posted work.
+- Credentials: new `CredentialsSaver.Save` (Core) calls `CredentialsChanged()` in a `finally` when the endpoint or token changed, so a failing token step after a saved endpoint still resets the state (decision B). The dialog also shows `CryptographicException` and `UnauthorizedAccessException`. Test: endpoint saved, token store throws, state is reset.
+- The upload re-stats the file (size, mtime) after copying it into staging and fails as transient if it changed, so an edit mid-copy is never sent under the old sha256 / Idempotency-Key.
+- `StateStore.SetHash` only writes when size and mtime still match the row (an observed change while hashing no longer receives the old content's hash).
+- `UnauthorizedAccessException` is permanent only when opening the source file; on the staging file it is transient.
+- A token with characters invalid in a header is a token error (`NotConfigured`, blocks uploads with a clear message) instead of a transient one; it is also rejected when saved.
+- `RealFileSystem` checks `FileAttributes.ReparsePoint` before reading `LinkTarget` (no extra SMB round trip per entry). `AddFolder` rejects a symlink or junction as a watched folder with a clear message.
+
+### Open review notes
+
+Known and deliberately not fixed in this prototype:
+
+- `Apply` holds the engine lock during a big first scan, so the tray `Stats()` call stalls until it finishes.
+- A case-only folder rename leaves duplicate rows until the next rescan.
+- A directory `Changed` event rescans its whole subtree.
+- The watcher debounce never flushes on a constantly busy folder; the periodic rescan covers it.
+- Overlapping roots are allowed.
+- Unexpected exceptions in the hash worker fault the batch with no backoff.
+
 ### Test results (Linux VM, .NET SDK 8.0.428)
 
 - `dotnet build` (solution: Core, Cli, Tray, tests): 0 warnings, 0 errors. The Tray project builds on Linux thanks to `EnableWindowsTargeting=true` in its csproj; `dotnet publish -r win-x64 --self-contained` also succeeds from Linux and produces a PE32+ GUI exe with `e_sqlite3.dll`.
-- `dotnet test tests/FolderSync.Core.Tests`: **125 passed, 0 failed** (66 test methods, theories expanded), stable over repeated runs. Covers the file filter, SHA-256 vectors, SQLite state and exact prefix matching, backoff math, the upload contract (headers, fields, status classification, token never in errors), staging failures, engine behaviour (per-path upload, rename/copy, stability wait, retries, token block, rescan, credentials reset, pause/remove/credentials mid-batch, unreadable folders, symlinks, concurrency cap, fixed rescan interval), settings, and the read-only guard.
-- Mutation check: removing each of the generation check, the unreadable-folder guard, the exact prefix query, the transient staging classification and the Pause batch stop makes the matching tests fail.
+- `dotnet test tests/FolderSync.Core.Tests`: **148 passed, 0 failed** (85 test methods, theories expanded; was 125 before round-1 fixes), stable over repeated runs. Covers the file filter, SHA-256 vectors, SQLite state and exact prefix matching, backoff math, the upload contract (headers, fields, status classification, token never in errors), staging failures, engine behaviour (per-path upload, rename/copy, stability wait, retries, token block, rescan, credentials reset, pause/remove/credentials mid-batch, unreadable folders, symlinks, concurrency cap, fixed rescan interval), settings, and the read-only guard.
+- Mutation check: removing each of the generation check, the unreadable-folder guard, the exact prefix query, the transient staging classification and the Pause batch stop makes the matching tests fail. The same was done for every round-1 fix below (12 mutants, all caught).
 - `windows/scripts/e2e.sh` against the Mac branch's mock server: **passed**. Wrong token: 3 requests for 8 files, then uploads paused, nothing stored. First scan: 5 documents uploaded (junk skipped, accented file name stored, the 503 on every first attempt retried). Second scan: no requests at all. Watched folder unchanged byte for byte and mtime for mtime. Watch mode (rescan 300 s, so only FileSystemWatcher): new file, rename, copy elsewhere and edit all sent (7 unique documents, 9 sources). State DB outside the watched folder.
 
 ### Verify on Windows
@@ -49,6 +78,7 @@ Then follow the checklist in `windows/README.md` ("Verify on Windows"): endpoint
 ### Not verified
 
 - The tray UI, folder picker, DPAPI store and single-instance mutex (compiled only); the published win-x64 build was never started.
+- The round-1 UI fixes (no freeze with an offline share, Quit not hanging, the credentials dialog) are covered on Linux only through an injected slow watcher factory, a blocking synchronization context and `CredentialsSaver`; they have not been seen working in the real tray on Windows.
 - `FileSystemWatcher` on Windows, mapped drives and UNC shares (only inotify on Linux), long paths, OneDrive online-only files (reading one downloads it).
 - Anything against a real Lexroom backend: only the mock server was used.
 
