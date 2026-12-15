@@ -51,3 +51,18 @@ final class MockUploader: Uploading, @unchecked Sendable {
     }
     var names: [String] { lock.lock(); defer { lock.unlock() }; return uploaded.map(\.relPath).sorted() }
 }
+
+/// Uploader that runs a hook during its first call, to change engine state while a batch is in flight.
+final class HookUploader: Uploading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private var fired = false
+    let hook: @Sendable () async -> Void
+    init(hook: @escaping @Sendable () async -> Void) { self.hook = hook }
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
+    private func next() -> Bool { lock.lock(); defer { lock.unlock() }; count += 1; let first = !fired; fired = true; return first }
+    func upload(_ request: UploadRequest) async throws -> UploadOutcome {
+        if next() { await hook() }
+        return .created
+    }
+}

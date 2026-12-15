@@ -113,9 +113,11 @@ public final class StateStore: @unchecked Sendable {
 
     /// Relative paths of known files under `prefix` ("" means the whole root).
     public func relPaths(root: String, under prefix: String) throws -> [String] {
-        let all = try query("SELECT rel_path FROM files WHERE root_id=?1", [.text(root)], { Self.text($0, 0) ?? "" })
-        guard !prefix.isEmpty else { return all }
-        return all.filter { $0 == prefix || $0.hasPrefix(prefix + "/") }
+        let rel: (OpaquePointer) -> String = { Self.text($0, 0) ?? "" }
+        guard !prefix.isEmpty else { return try query("SELECT rel_path FROM files WHERE root_id=?1", [.text(root)], rel) }
+        // "0" is the character right after "/", so the range is exactly the keys starting with "prefix/".
+        return try query("SELECT rel_path FROM files WHERE root_id=?1 AND (rel_path=?2 OR (rel_path>=?3 AND rel_path<?4))",
+                         [.text(root), .text(prefix), .text(prefix + "/"), .text(prefix + "0")], rel)
     }
 
     private static let eligible = "(status='pending' OR (status='error' AND attempts < ?1 AND next_attempt_at <= ?2))"

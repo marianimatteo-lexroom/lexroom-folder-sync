@@ -12,7 +12,7 @@ public struct SyncConfig: Sendable {
     /// After this many failed attempts a file stays in "error" until Rescan now or until it changes.
     public var maxAttempts = 10
     /// Delay between retries of failed files, the only retry layer (30s, 60s, 120s ... up to 1h).
-    public var cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 30, maxDelay: 3600, jitter: 0)
+    public var cooldown = RetryPolicy(baseDelay: 30, maxDelay: 3600)
     public init() {}
 }
 
@@ -37,6 +37,8 @@ public actor SyncEngine {
     private var scanning = false
     private var globalError: String?
     private var nextScan = Date.distantPast
+    private var generation = 0
+    private var batchAbort = AbortFlag()
     private var loopTask: Task<Void, Never>?
     private var onUpdate: (@Sendable () -> Void)?
 
@@ -65,15 +67,22 @@ public actor SyncEngine {
 
     public func removeRoot(_ id: String) {
         roots[id] = nil
+        stopBatch()
         unreachable.remove(id)
         seen = seen.filter { !$0.key.hasPrefix(id + "\u{0}") }
         try? store.deleteRoot(id)
         notify()
     }
 
+    /// Tells the running hash/upload batch not to start further files; later batches get a fresh flag.
+    private func stopBatch() {
+        batchAbort.set()
+        batchAbort = AbortFlag()
+    }
+
     func isScanDue() -> Bool { now() >= nextScan }
     public func setOnUpdate(_ handler: (@Sendable () -> Void)?) { onUpdate = handler }
-    public func pause() { paused = true; notify() }
+    public func pause() { paused = true; stopBatch(); notify() }
     public func resume() { paused = false; notify() }
 
     public func start() {
@@ -98,6 +107,8 @@ public actor SyncEngine {
 
     /// Endpoint or token changed: forget what was uploaded (everything is sent again) and lift a token block.
     public func credentialsChanged() {
+        generation += 1
+        stopBatch()
         try? store.resetUploaded()
         globalError = nil
         notify()
@@ -121,7 +132,6 @@ public actor SyncEngine {
         return s
     }
 
-    public func recentErrors(limit: Int = 50) -> [FileRecord] { (try? store.recentErrors(limit: limit)) ?? [] }
 
     /// Scans, then processes until nothing is runnable. Used by the CLI and tests.
     /// With `waitForRetries`, files in their retry cooldown count as unsettled (the CLI uses this).
@@ -199,6 +209,7 @@ public actor SyncEngine {
         try? store.transaction {
             for f in result.files { observe(root: root, rel: f.relPath, size: f.size, mtime: f.mtime) }
             for rel in try store.relPaths(root: root.id, under: subpath) where !found.contains(rel) {
+                if result.unreadableFolders.contains(where: { rel.hasPrefix($0 + "/") }) { continue }
                 forget(root: root.id, rel: rel)
             }
         }
@@ -223,14 +234,16 @@ public actor SyncEngine {
         guard !paused, !busy else { return }
         busy = true
         defer { busy = false }
-        await hashStableFiles()
-        await uploadPending()
+        let abort = batchAbort
+        await hashStableFiles(abort: abort)
+        await uploadPending(abort: abort)
+        if batchAbort === abort, abort.isSet { batchAbort = AbortFlag() }
         notify()
     }
 
     private func limit() -> Int { min(3, max(1, config.concurrency)) }
 
-    private func hashStableFiles() async {
+    private func hashStableFiles(abort: AbortFlag) async {
         let t = now()
         guard let candidates = try? store.filesNeedingHash(now: t.timeIntervalSince1970, maxAttempts: config.maxAttempts) else { return }
         var ready: [(FileRecord, String)] = []
@@ -256,9 +269,10 @@ public actor SyncEngine {
             ready.append((rec, abs))
         }
 
-        enum Hashed: Sendable { case ok(FileRecord, String), changed(FileRecord), failed(FileRecord, String) }
+        enum Hashed: Sendable { case ok(FileRecord, String), changed(FileRecord), failed(FileRecord, String), skipped }
         await boundedRun(ready, limit: limit(), work: { (rec, abs) -> Hashed in
-            await offload {
+            guard !abort.isSet else { return .skipped }
+            return await offload {
                 do {
                     let hash = try SHA256Hasher.hex(ofFileAt: abs)
                     // The file must be unchanged after hashing, otherwise the hash is stale.
@@ -275,6 +289,8 @@ public actor SyncEngine {
                 try? self.store.setHash(root: rec.rootID, rel: rec.relPath, hash: hash, now: t)
             case .changed(let rec):
                 self.seen[self.key(rec.rootID, rec.relPath)] = nil
+            case .skipped:
+                break
             case .failed(let rec, let message):
                 let attempts = rec.attempts + 1
                 try? self.store.markFileError(root: rec.rootID, rel: rec.relPath, message: message, attempts: attempts,
@@ -284,11 +300,11 @@ public actor SyncEngine {
     }
 
     /// Every path is uploaded with its own metadata; only an unchanged path (same hash, size, mtime) is skipped.
-    private func uploadPending() async {
+    private func uploadPending(abort: AbortFlag) async {
         guard globalError == nil else { return }
+        let batchGeneration = generation
         let t = now().timeIntervalSince1970
         guard let ready = try? store.filesReadyToUpload(now: t, maxAttempts: config.maxAttempts) else { return }
-        let abort = AbortFlag()
 
         enum Result: Sendable {
             case done(FileRecord, UploadOutcome), failed(FileRecord, UploadError), changed(FileRecord), missing(FileRecord), skipped
@@ -316,6 +332,8 @@ public actor SyncEngine {
                 return .failed(rec, .transient(error.localizedDescription))
             }
         }, handle: { result in
+            // Results from before a credentials change belong to the old server or token.
+            guard batchGeneration == self.generation else { return }
             let t = self.now().timeIntervalSince1970
             switch result {
             case .done(let rec, let outcome):

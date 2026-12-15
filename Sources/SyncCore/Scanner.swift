@@ -10,6 +10,8 @@ public struct ScanResult: Sendable {
     public var files: [ScannedFile] = []
     /// False when the root (or sub folder) could not be listed, e.g. an unmounted share.
     public var reachable = true
+    /// Sub folders that could not be listed; files beneath them must not be treated as deleted.
+    public var unreadableFolders: [String] = []
 }
 
 /// Walks a folder tree using lstat and directory listings only. Symlinks are skipped.
@@ -29,7 +31,7 @@ public enum Scanner {
 
     private static func walk(dir: String, rel: String, filter: FileFilter, into result: inout ScanResult, isTop: Bool) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
-            if isTop { result.reachable = false }
+            if isTop { result.reachable = false } else { result.unreadableFolders.append(rel) }
             return
         }
         for name in names.sorted() {

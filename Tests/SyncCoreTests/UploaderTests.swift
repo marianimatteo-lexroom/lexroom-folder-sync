@@ -45,5 +45,19 @@ final class UploaderTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
     }
+
+    func testMultipartWriteFailureIsATransientUploadErrorNotACrash() throws {
+        #if os(Linux)
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: "/dev/full"))
+        let dir = try TestDir()
+        let src = try dir.write("doc.pdf", "PDFDATA")
+        XCTAssertThrowsError(try Multipart.writeBody(fields: [("sha256", "abc")], fileField: "file", fileName: "doc.pdf",
+                                                      sourcePath: src, to: URL(fileURLWithPath: "/dev/full"))) { error in
+            guard case .transient = error as? UploadError else { return XCTFail("expected transient, got \(error)") }
+        }
+        #else
+        throw XCTSkip("uses /dev/full")
+        #endif
+    }
 }
 

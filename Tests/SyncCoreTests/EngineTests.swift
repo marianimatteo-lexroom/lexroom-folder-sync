@@ -5,7 +5,7 @@ final class EngineTests: XCTestCase {
     private func makeEngine(_ dir: TestDir, uploader: MockUploader, configure: (inout SyncConfig) -> Void = { _ in }) async throws -> (SyncEngine, StateStore) {
         var config = SyncConfig()
         config.stabilityWindow = 0
-        config.cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 0, maxDelay: 0, jitter: 0)
+        config.cooldown = RetryPolicy(baseDelay: 0, maxDelay: 0)
         configure(&config)
         let store = try StateStore(path: ":memory:")
         let engine = SyncEngine(config: config, store: store, uploader: uploader, sleep: { _ in })
@@ -118,7 +118,7 @@ final class EngineTests: XCTestCase {
         let dir = try TestDir()
         try dir.write("Rossi/a.pdf", "a")
         let up = MockUploader(); up.always = .transient("connection refused")
-        let (engine, store) = try await makeEngine(dir, uploader: up) { $0.cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 1000, maxDelay: 1000, jitter: 0) }
+        let (engine, store) = try await makeEngine(dir, uploader: up) { $0.cooldown = RetryPolicy(baseDelay: 1000, maxDelay: 1000) }
         _ = await engine.runUntilSettled(timeout: 5)
         let rec = try XCTUnwrap(try store.file(root: "r1", rel: "Rossi/a.pdf"))
         XCTAssertEqual(rec.status, .error); XCTAssertEqual(rec.attempts, 1)
@@ -215,6 +215,66 @@ final class EngineTests: XCTestCase {
 
     }
 
+    /// Runs one upload batch (one worker) with `hook` firing during the first upload.
+    private func batchWithHook(files: Int, _ hook: @escaping @Sendable (SyncEngine) async -> Void) async throws -> (HookUploader, SyncEngine, TestDir) {
+        let dir = try TestDir()
+        for i in 0..<files { try dir.write("Rossi/f\(i).pdf", "content \(i)") }
+        let box = EngineBox()
+        let up = HookUploader { if let e = box.engine { await hook(e) } }
+        var config = SyncConfig(); config.stabilityWindow = 0; config.concurrency = 1
+        let engine = SyncEngine(config: config, store: try StateStore(path: ":memory:"), uploader: up, sleep: { _ in })
+        box.engine = engine
+        await engine.setRoots([WatchedRoot(id: "r1", name: "Clienti", path: dir.path)])
+        await engine.scanAll()
+        await engine.process()
+        return (up, engine, dir)
+    }
+
+    func testPauseStopsTheRunningBatch() async throws {
+        let (up, engine, dir) = try await batchWithHook(files: 5) { await $0.pause() }
+        defer { withExtendedLifetime(dir) {} }
+        XCTAssertEqual(up.calls, 1, "no further uploads start after Pause")
+        let s = await engine.stats()
+        XCTAssertEqual(s.uploaded, 1); XCTAssertEqual(s.pending, 4); XCTAssertTrue(s.paused)
+        await engine.resume(); await engine.process()
+        let after = await engine.stats()
+        XCTAssertEqual(after.uploaded, 5, "resume continues with a fresh batch")
+    }
+
+    func testRemoveRootStopsTheRunningBatch() async throws {
+        let (up, engine, dir) = try await batchWithHook(files: 5) { await $0.removeRoot("r1") }
+        defer { withExtendedLifetime(dir) {} }
+        XCTAssertEqual(up.calls, 1)
+        let s = await engine.stats()
+        XCTAssertEqual(s.indexed, 0)
+    }
+
+    func testCredentialsChangeDuringBatchIgnoresStaleResults() async throws {
+        let (up, engine, dir) = try await batchWithHook(files: 3) { await $0.credentialsChanged() }
+        defer { withExtendedLifetime(dir) {} }
+        XCTAssertEqual(up.calls, 1)
+        let s = await engine.stats()
+        XCTAssertEqual(s.uploaded, 0, "the in-flight result belongs to the old server and is dropped")
+        XCTAssertEqual(s.pending, 3)
+    }
+
+    func testUnreadableSubfolderIsNotPrunedAsDeleted() async throws {
+        try XCTSkipIf(geteuid() == 0, "permissions are not enforced for root")
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "a"); try dir.write("Verdi/b.pdf", "b")
+        let (engine, _) = try await makeEngine(dir, uploader: MockUploader())
+        _ = await engine.runUntilSettled(timeout: 5)
+        let locked = dir.path + "/Verdi"
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked) }
+        await engine.scanAll()
+        let s = await engine.stats()
+        XCTAssertEqual(s.indexed, 2, "a folder that failed to list keeps its files")
+        let scan = Scanner.scan(rootPath: dir.path)
+        XCTAssertEqual(scan.unreadableFolders, ["Verdi"])
+        XCTAssertEqual(scan.files.map(\.relPath), ["Rossi/a.pdf"])
+    }
+
     func testRespectsConcurrencyLimit() async throws {
         let dir = try TestDir()
         for i in 0..<12 { try dir.write("M/f\(i).pdf", "content-\(i)") }
@@ -274,5 +334,13 @@ final class SlowUploader: Uploading, @unchecked Sendable {
         try await Task.sleep(nanoseconds: 50_000_000)
         change(-1)
         return .created
+    }
+}
+
+final class EngineBox: @unchecked Sendable {
+    private let lock = NSLock(); private var value: SyncEngine?
+    var engine: SyncEngine? {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
     }
 }

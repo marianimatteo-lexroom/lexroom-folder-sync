@@ -16,7 +16,7 @@ Sources/
     StateStore         SQLite: files(root, path, hash, size, mtime, status, last_error, attempts, ...), one row per path
     Multipart          streams the upload body to a temp file
     HTTPUploader       POST {endpoint}/v1/ingest, Bearer token, Idempotency-Key = hash
-    RetryPolicy        exponential backoff with jitter; sets the per-file cooldown after a failed upload
+    RetryPolicy        exponential backoff; sets the per-file cooldown after a failed upload
     SyncEngine         scan diff -> stability wait -> hash -> bounded per-path uploads; pause/resume; rescan timer
   LexroomFolderSync/   macOS only (#if os(macOS)): MenuBarExtra UI, Keychain, NSOpenPanel + bookmarks, FSEvents
   synccli/             runs SyncCore against folders on any OS (used for the Linux end-to-end test)
@@ -43,7 +43,7 @@ Requires Swift 5.9+ (tested with 6.0.3 on Ubuntu 24.04; on Ubuntu also `sudo apt
 
 ```bash
 swift build
-swift test            # 33 tests: filter, SHA-256 vectors, SQLite, backoff math, multipart, engine (per-path upload, credentials reset, token block), read-only guard
+swift test            # 39 tests: filter, SHA-256 vectors, SQLite, backoff math, multipart, engine (per-path upload, credentials reset, token block, pause and removal mid-batch, unreadable folders), read-only guard
 ```
 
 On Linux the `LexroomFolderSync` target compiles to a stub that prints a message; the real app only exists on macOS.

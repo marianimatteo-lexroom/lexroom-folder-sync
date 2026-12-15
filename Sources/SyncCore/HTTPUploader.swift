@@ -64,6 +64,8 @@ public final class HTTPUploader: Uploading, @unchecked Sendable {
         let boundary: String
         do {
             boundary = try Multipart.writeBody(fields: fields, fileField: "file", fileName: r.filename, sourcePath: r.absolutePath, to: bodyURL)
+        } catch let e as UploadError {
+            throw e
         } catch {
             throw UploadError.permanent("Cannot read file: \(error.localizedDescription)")
         }

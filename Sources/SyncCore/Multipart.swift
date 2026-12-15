@@ -30,18 +30,21 @@ public enum Multipart {
         _ = FileManager.default.createFile(atPath: bodyURL.path, contents: nil)
         let out = try FileHandle(forWritingTo: bodyURL)
         defer { try? out.close() }
-        for (name, value) in fields {
-            out.write(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(sanitize(name))\"\r\n\r\n\(value)\r\n".utf8))
+        func put(_ data: Data) throws {
+            do { try out.write(contentsOf: data) } catch { throw UploadError.transient("Cannot stage upload (disk full?): \(error.localizedDescription)") }
         }
-        out.write(Data(("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(fileField)\"; filename=\"\(sanitize(fileName))\"\r\n"
+        for (name, value) in fields {
+            try put(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(sanitize(name))\"\r\n\r\n\(value)\r\n".utf8))
+        }
+        try put(Data(("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(fileField)\"; filename=\"\(sanitize(fileName))\"\r\n"
             + "Content-Type: \(mimeType(forFileName: fileName))\r\n\r\n").utf8))
         let source = try ReadOnlyFile(path: sourcePath)
         while true {
             let chunk = try source.read(upTo: 1 << 20)
             if chunk.isEmpty { break }
-            out.write(Data(chunk))
+            try put(Data(chunk))
         }
-        out.write(Data("\r\n--\(boundary)--\r\n".utf8))
+        try put(Data("\r\n--\(boundary)--\r\n".utf8))
         return boundary
     }
 }

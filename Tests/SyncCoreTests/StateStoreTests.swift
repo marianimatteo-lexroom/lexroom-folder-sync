@@ -49,4 +49,16 @@ final class StateStoreTests: XCTestCase {
         XCTAssertEqual(try s2.counts().indexed, 1)
         XCTAssertEqual(try s2.meta("last_sync"), "42")
     }
+
+    func testRelPathsPrefixIsExactFolderMatch() throws {
+        let s = try StateStore(path: ":memory:")
+        for rel in ["A/x.pdf", "A/sub/y.pdf", "A-b/z.pdf", "A0/w.pdf", "AA/v.pdf", "A.pdf"] {
+            try s.upsertObserved(root: "r", rel: rel, size: 1, mtime: 1, now: 0)
+        }
+        try s.upsertObserved(root: "other", rel: "A/x.pdf", size: 1, mtime: 1, now: 0)
+        XCTAssertEqual(try s.relPaths(root: "r", under: "A").sorted(), ["A/sub/y.pdf", "A/x.pdf"])
+        XCTAssertEqual(try s.relPaths(root: "r", under: "A/x.pdf"), ["A/x.pdf"])
+        XCTAssertEqual(try s.relPaths(root: "r", under: "").count, 6)
+    }
 }
+
