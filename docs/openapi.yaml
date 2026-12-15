@@ -1,0 +1,73 @@
+openapi: 3.0.3
+info:
+  title: Lexroom ingestion API (folder sync)
+  version: 0.1.0
+  description: |
+    Endpoint used by Lexroom Folder Sync to push client documents. The mock server in
+    `mock-server/` implements this contract; the real Lexroom backend can implement the same.
+servers:
+  - url: https://api.example.com   # the "endpoint" configured in the app; the client appends /v1/ingest
+security:
+  - bearerAuth: []
+paths:
+  /v1/ingest:
+    post:
+      operationId: ingestDocument
+      summary: Upload one document (new or changed)
+      description: |
+        Idempotent. The client sends the document SHA-256 as `Idempotency-Key` (it must equal the
+        `sha256` field). Re-sending content the server already has returns 200 `duplicate`
+        and must not create a second copy. The server should recompute the hash and reject mismatches.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+          description: Lowercase hex SHA-256 of the file content.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, sha256, relative_path, root_folder, original_filename, size, mtime]
+              properties:
+                file: { type: string, format: binary }
+                sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                relative_path:
+                  type: string
+                  description: Path relative to the watched root, "/" separated, e.g. `Rossi vs Bianchi/Atti/citazione.pdf`.
+                root_folder: { type: string, description: Name of the watched root folder, e.g. `Clienti`. }
+                client_or_matter:
+                  type: string
+                  description: First folder level below the root. Omitted when the file sits directly in the root.
+                original_filename: { type: string }
+                size: { type: integer, format: int64, description: Size in bytes. }
+                mtime: { type: string, format: date-time, description: File modification time (UTC, ISO 8601). }
+      responses:
+        '201':
+          description: Stored as a new document.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IngestResult' }
+        '200':
+          description: Content already known (same hash). Nothing was stored again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IngestResult' }
+        '400': { description: Idempotency-Key differs from sha256 or request is malformed. Not retried. }
+        '401': { description: Missing or invalid token. The client stops uploading and asks the user to check Settings. }
+        '413': { description: File too large. Not retried. }
+        '422': { description: sha256 or size does not match the uploaded bytes. Not retried. }
+        '429': { description: Rate limited. Retried with backoff. }
+        '503': { description: Temporary failure. Retried with exponential backoff. }
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+  schemas:
+    IngestResult:
+      type: object
+      required: [status, id]
+      properties:
+        status: { type: string, enum: [created, duplicate] }
+        id: { type: string, description: Server-side document id (the mock uses the hash). }

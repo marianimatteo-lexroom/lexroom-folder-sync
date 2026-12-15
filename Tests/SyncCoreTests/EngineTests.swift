@@ -1,0 +1,201 @@
+import XCTest
+@testable import SyncCore
+
+final class EngineTests: XCTestCase {
+    private func makeEngine(_ dir: TestDir, uploader: MockUploader, configure: (inout SyncConfig) -> Void = { _ in }) async throws -> (SyncEngine, StateStore) {
+        var config = SyncConfig()
+        config.stabilityWindow = 0
+        config.retry = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0, jitter: 0)
+        config.cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 0, maxDelay: 0, jitter: 0)
+        configure(&config)
+        let store = try StateStore(path: ":memory:")
+        let engine = SyncEngine(config: config, store: store, uploader: uploader, sleep: { _ in })
+        await engine.setRoots([WatchedRoot(id: "r1", name: "Clienti", path: dir.path)])
+        return (engine, store)
+    }
+
+    func testFullScanUploadsOnlySupportedFilesWithMetadata() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi vs Bianchi/atto.pdf", "atto")
+        try dir.write("Rossi vs Bianchi/Atti/sub/memoria.docx", "memoria")
+        try dir.write("Verdi/mail.eml", "mail")
+        try dir.write("Verdi/.DS_Store", "x")
+        try dir.write("Verdi/~$mail.docx", "x")
+        try dir.write("Verdi/draft.tmp", "x")
+        try dir.write("Verdi/notes.txt", "x")
+        try dir.write(".hidden/secret.pdf", "x")
+        let up = MockUploader()
+        let (engine, _) = try await makeEngine(dir, uploader: up)
+        let stats = await engine.runUntilSettled(timeout: 10)
+        XCTAssertEqual(up.names, ["Rossi vs Bianchi/Atti/sub/memoria.docx", "Rossi vs Bianchi/atto.pdf", "Verdi/mail.eml"])
+        XCTAssertEqual(stats.indexed, 3); XCTAssertEqual(stats.uploaded, 3); XCTAssertEqual(stats.errored, 0)
+        let memoria = try XCTUnwrap(up.uploaded.first { $0.filename == "memoria.docx" })
+        XCTAssertEqual(memoria.clientOrMatter, "Rossi vs Bianchi")
+        XCTAssertEqual(memoria.rootName, "Clienti")
+        XCTAssertEqual(memoria.sha256, SHA256Hasher.hex(of: Array("memoria".utf8)))
+        XCTAssertEqual(memoria.size, 7)
+    }
+
+    func testUnchangedFilesAreNotResentAndRenameMoveAndCopyAreDeduped() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "same-content")
+        let up = MockUploader()
+        let (engine, _) = try await makeEngine(dir, uploader: up)
+        _ = await engine.runUntilSettled(timeout: 10)
+        XCTAssertEqual(up.uploaded.count, 1)
+
+        _ = await engine.runUntilSettled(timeout: 10)
+        XCTAssertEqual(up.uploaded.count, 1, "unchanged file must not be re-sent")
+
+        try FileManager.default.moveItem(atPath: dir.path + "/Rossi/a.pdf", toPath: dir.path + "/Rossi/renamed.pdf")
+        try FileManager.default.createDirectory(atPath: dir.path + "/Bianchi", withIntermediateDirectories: true)
+        try FileManager.default.moveItem(atPath: dir.path + "/Rossi/renamed.pdf", toPath: dir.path + "/Bianchi/moved.pdf")
+        try dir.write("Bianchi/copy.pdf", "same-content")
+        let stats = await engine.runUntilSettled(timeout: 10)
+        XCTAssertEqual(up.uploaded.count, 1, "rename, move and copy share the hash and must not be re-sent")
+        XCTAssertEqual(stats.indexed, 2); XCTAssertEqual(stats.uploaded, 2); XCTAssertEqual(stats.pending, 0)
+    }
+
+    func testModifiedFileIsUploadedAgain() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "v1", mtime: Date(timeIntervalSince1970: 1_700_000_000))
+        let up = MockUploader()
+        let (engine, _) = try await makeEngine(dir, uploader: up)
+        _ = await engine.runUntilSettled(timeout: 10)
+        try dir.write("Rossi/a.pdf", "v2-longer", mtime: Date(timeIntervalSince1970: 1_700_000_100))
+        _ = await engine.runUntilSettled(timeout: 10)
+        XCTAssertEqual(up.uploaded.map(\.size), [2, 9])
+    }
+
+    func testWaitsForStabilityBeforeUploading() async throws {
+        let dir = try TestDir()
+        let path = try dir.write("Rossi/growing.pdf", "part1")
+        let up = MockUploader()
+        let clock = Clock(Date())
+        let store = try StateStore(path: ":memory:")
+        var config = SyncConfig(); config.stabilityWindow = 5
+        let engine = SyncEngine(config: config, store: store, uploader: up, now: { clock.now }, sleep: { _ in })
+        await engine.setRoots([WatchedRoot(id: "r1", name: "Clienti", path: dir.path)])
+        await engine.scanAll()
+
+        clock.advance(3); await engine.process()
+        XCTAssertEqual(up.uploaded.count, 0, "only 3s old")
+        // The file is still being written: size changes, window restarts.
+        let h = try FileHandle(forWritingTo: URL(fileURLWithPath: path)); h.seekToEndOfFile(); h.write(Data("part2".utf8)); try h.close()
+        clock.advance(3); await engine.process()
+        clock.advance(3); await engine.process()
+        XCTAssertEqual(up.uploaded.count, 0, "changed 3s ago, window restarted")
+        clock.advance(6); await engine.process()
+        clock.advance(0.1); await engine.process()
+        XCTAssertEqual(up.uploaded.count, 1)
+        XCTAssertEqual(up.uploaded.first?.size, 10)
+    }
+
+    func testTransientFailuresAreRetriedAndEventuallyErrorWithAttempts() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/flaky.pdf", "flaky")
+        try dir.write("Rossi/broken.pdf", "broken")
+        let up = MockUploader()
+        up.failures["flaky.pdf"] = [.transient("503"), .transient("503")]
+        up.failures["broken.pdf"] = [.permanent("HTTP 422 bad")]
+        let (engine, store) = try await makeEngine(dir, uploader: up)
+        let stats = await engine.runUntilSettled(timeout: 10)
+        XCTAssertEqual(up.names, ["Rossi/flaky.pdf"], "flaky succeeded on the 3rd try inside the retry policy")
+        XCTAssertEqual(stats.uploaded, 1); XCTAssertEqual(stats.errored, 1)
+        let err = try XCTUnwrap(try store.recentErrors(limit: 1).first)
+        XCTAssertEqual(err.relPath, "Rossi/broken.pdf")
+        XCTAssertEqual(err.lastError, "HTTP 422 bad")
+        // Rescan now retries failed files.
+        up.failures["broken.pdf"] = []
+        await engine.rescanNow()
+        XCTAssertEqual(up.names, ["Rossi/broken.pdf", "Rossi/flaky.pdf"])
+        let after = await engine.stats()
+        XCTAssertEqual(after.errored, 0)
+    }
+
+    func testTransientExhaustionRecordsAttemptsAndBacksOff() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "a")
+        let up = MockUploader(); up.always = .transient("connection refused")
+        let (engine, store) = try await makeEngine(dir, uploader: up) { $0.cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 1000, maxDelay: 1000, jitter: 0) }
+        _ = await engine.runUntilSettled(timeout: 5)
+        let rec = try XCTUnwrap(try store.file(root: "r1", rel: "Rossi/a.pdf"))
+        XCTAssertEqual(rec.status, .error); XCTAssertEqual(rec.attempts, 1)
+        XCTAssertGreaterThan(rec.nextAttemptAt, Date().timeIntervalSince1970 + 900)
+        XCTAssertEqual(try store.filesReadyToUpload(now: Date().timeIntervalSince1970, maxAttempts: 10).count, 0)
+    }
+
+    func testUnauthorizedBlocksUploadsWithoutBurningAttempts() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "a"); try dir.write("Rossi/b.pdf", "b")
+        let up = MockUploader(); up.always = .unauthorized("Server rejected the API token (HTTP 401)")
+        let (engine, store) = try await makeEngine(dir, uploader: up)
+        let stats = await engine.runUntilSettled(timeout: 5)
+        XCTAssertNotNil(stats.globalError)
+        XCTAssertEqual(stats.errored, 0)
+        XCTAssertEqual(try store.counts().pending, 2)
+    }
+
+    func testDeletedFilesLeaveStateButUnreachableRootDoesNot() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "a"); try dir.write("Rossi/b.pdf", "b")
+        let up = MockUploader()
+        let (engine, _) = try await makeEngine(dir, uploader: up)
+        _ = await engine.runUntilSettled(timeout: 5)
+        try FileManager.default.removeItem(atPath: dir.path + "/Rossi/b.pdf")
+        await engine.scanAll()
+        let afterDelete = await engine.stats()
+        XCTAssertEqual(afterDelete.indexed, 1)
+
+        await engine.setRoots([WatchedRoot(id: "r1", name: "Clienti", path: dir.path + "-unmounted")])
+        await engine.scanAll()
+        let s = await engine.stats()
+        XCTAssertEqual(s.indexed, 1, "an unmounted share must not wipe state")
+        XCTAssertEqual(s.unreachableRoots, ["Clienti"])
+    }
+
+    func testHandleChangesPicksUpNewFilesAndFolders() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "a")
+        let up = MockUploader()
+        let (engine, _) = try await makeEngine(dir, uploader: up)
+        _ = await engine.runUntilSettled(timeout: 5)
+        let newFile = try dir.write("Verdi/new.pdf", "new")
+        await engine.handleChanges(rootID: "r1", paths: [dir.path + "/Verdi", newFile, dir.path + "/Verdi/.DS_Store"])
+        _ = await engine.process(); await engine.process()
+        XCTAssertEqual(up.names, ["Rossi/a.pdf", "Verdi/new.pdf"])
+    }
+
+    func testRespectsConcurrencyLimit() async throws {
+        let dir = try TestDir()
+        for i in 0..<12 { try dir.write("M/f\(i).pdf", "content-\(i)") }
+        let up = SlowUploader()
+        let store = try StateStore(path: ":memory:")
+        var config = SyncConfig(); config.stabilityWindow = 0; config.concurrency = 10
+        let engine = SyncEngine(config: config, store: store, uploader: up, sleep: { _ in })
+        await engine.setRoots([WatchedRoot(id: "r", name: "C", path: dir.path)])
+        let stats = await engine.runUntilSettled(timeout: 20)
+        XCTAssertEqual(stats.uploaded, 12)
+        XCTAssertLessThanOrEqual(up.maxInFlight, 3)
+        XCTAssertGreaterThanOrEqual(up.maxInFlight, 2)
+    }
+}
+
+final class Clock: @unchecked Sendable {
+    private let lock = NSLock(); private var current: Date
+    init(_ d: Date) { current = d }
+    var now: Date { lock.lock(); defer { lock.unlock() }; return current }
+    func advance(_ s: TimeInterval) { lock.lock(); current = current.addingTimeInterval(s); lock.unlock() }
+}
+
+final class SlowUploader: Uploading, @unchecked Sendable {
+    private let lock = NSLock(); private var inFlight = 0; private var peak = 0
+    var maxInFlight: Int { lock.lock(); defer { lock.unlock() }; return peak }
+    private func change(_ delta: Int) { lock.lock(); inFlight += delta; peak = max(peak, inFlight); lock.unlock() }
+    func upload(_ request: UploadRequest) async throws -> UploadOutcome {
+        change(1)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        change(-1)
+        return .created
+    }
+}

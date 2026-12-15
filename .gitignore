@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+*.xcodeproj
+xcuserdata/
+dist/
+mock-server/.venv/
+mock-server/data/
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

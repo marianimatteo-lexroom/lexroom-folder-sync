@@ -1,0 +1,37 @@
+import XCTest
+@testable import SyncCore
+
+final class UploaderTests: XCTestCase {
+    func testEndpointValidation() throws {
+        XCTAssertEqual(try Endpoint.ingestURL(from: "https://api.lexroom.ai/").absoluteString, "https://api.lexroom.ai/v1/ingest")
+        XCTAssertEqual(try Endpoint.ingestURL(from: "http://localhost:8000").absoluteString, "http://localhost:8000/v1/ingest")
+        XCTAssertEqual(try Endpoint.ingestURL(from: "http://127.0.0.1:8000/").absoluteString, "http://127.0.0.1:8000/v1/ingest")
+        XCTAssertThrowsError(try Endpoint.ingestURL(from: "http://example.com"))
+        XCTAssertThrowsError(try Endpoint.ingestURL(from: ""))
+        XCTAssertThrowsError(try Endpoint.ingestURL(from: "ftp://x"))
+    }
+
+    func testStatusMapping() throws {
+        XCTAssertEqual(try HTTPUploader.interpret(status: 201, body: Data(#"{"status":"created"}"#.utf8)), .created)
+        XCTAssertEqual(try HTTPUploader.interpret(status: 200, body: Data(#"{"status":"duplicate"}"#.utf8)), .duplicate)
+        func err(_ s: Int) -> UploadError? {
+            do { _ = try HTTPUploader.interpret(status: s, body: Data()); return nil } catch { return error as? UploadError }
+        }
+        for s in [429, 500, 503, 408] { guard case .transient = err(s) else { return XCTFail("\(s)") } }
+        for s in [401, 403] { guard case .unauthorized = err(s) else { return XCTFail("\(s)") } }
+        for s in [400, 413, 422] { guard case .permanent = err(s) else { return XCTFail("\(s)") } }
+    }
+
+    func testMultipartBodyContainsMetadataAndFile() throws {
+        let dir = try TestDir()
+        let src = try dir.write("doc.pdf", "PDFDATA")
+        let body = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: body) }
+        let boundary = try Multipart.writeBody(fields: [("sha256", "abc"), ("client_or_matter", "Rossi")], fileField: "file",
+                                               fileName: "doc.pdf", sourcePath: src, to: body)
+        let text = String(decoding: try Data(contentsOf: body), as: UTF8.self)
+        XCTAssertTrue(text.contains("name=\"sha256\"\r\n\r\nabc"))
+        XCTAssertTrue(text.contains("name=\"client_or_matter\"\r\n\r\nRossi"))
+        XCTAssertTrue(text.contains("filename=\"doc.pdf\"\r\nContent-Type: application/pdf\r\n\r\nPDFDATA\r\n--\(boundary)--"))
+    }
+}
