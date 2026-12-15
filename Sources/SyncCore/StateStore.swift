@@ -35,7 +35,6 @@ public final class StateStore: @unchecked Sendable {
             attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL, PRIMARY KEY (root_id, rel_path));
         CREATE INDEX IF NOT EXISTS files_hash ON files(hash);
-        CREATE TABLE IF NOT EXISTS uploaded_hashes (hash TEXT PRIMARY KEY, uploaded_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
     }
@@ -59,13 +58,10 @@ public final class StateStore: @unchecked Sendable {
                 [.text(root), .text(rel), .text(hash), .double(now)])
     }
 
-    /// Marks every file with this content hash as uploaded and remembers the hash.
-    public func markHashUploaded(_ hash: String, now: Double) throws {
-        try transaction {
-            try run("INSERT OR IGNORE INTO uploaded_hashes (hash, uploaded_at) VALUES (?1, ?2)", [.text(hash), .double(now)])
-            try run("UPDATE files SET status='uploaded', last_error=NULL, updated_at=?2 WHERE hash=?1",
-                    [.text(hash), .double(now)])
-        }
+    /// Marks one path as uploaded, provided it still has the hash that was sent (a change in between resets it).
+    public func markFileUploaded(root: String, rel: String, hash: String, now: Double) throws {
+        try run("UPDATE files SET status='uploaded', last_error=NULL, updated_at=?4 WHERE root_id=?1 AND rel_path=?2 AND hash=?3",
+                [.text(root), .text(rel), .text(hash), .double(now)])
     }
 
     /// Records a failure for one file (hashing problems, oversize files).
@@ -76,12 +72,17 @@ public final class StateStore: @unchecked Sendable {
         """, [.text(root), .text(rel), .text(message), .int(Int64(attempts)), .double(nextAttemptAt), .double(now)])
     }
 
-    /// Records an upload failure for every not-yet-uploaded file sharing the hash.
-    public func markHashError(_ hash: String, message: String, attempts: Int, nextAttemptAt: Double, now: Double) throws {
+    /// Records an upload failure for one path, provided it still has the hash that was sent.
+    public func markUploadError(root: String, rel: String, hash: String, message: String, attempts: Int, nextAttemptAt: Double, now: Double) throws {
         try run("""
-        UPDATE files SET status='error', last_error=?2, attempts=?3, next_attempt_at=?4, updated_at=?5
-        WHERE hash=?1 AND status!='uploaded'
-        """, [.text(hash), .text(message), .int(Int64(attempts)), .double(nextAttemptAt), .double(now)])
+        UPDATE files SET status='error', last_error=?4, attempts=?5, next_attempt_at=?6, updated_at=?7
+        WHERE root_id=?1 AND rel_path=?2 AND hash=?3
+        """, [.text(root), .text(rel), .text(hash), .text(message), .int(Int64(attempts)), .double(nextAttemptAt), .double(now)])
+    }
+
+    /// Endpoint or token changed: every known file is sent again to the new server.
+    public func resetUploaded() throws {
+        try run("UPDATE files SET status='pending', last_error=NULL, attempts=0, next_attempt_at=0", [])
     }
 
     /// Forgets every record of a root that is no longer watched (database only).
@@ -110,10 +111,6 @@ public final class StateStore: @unchecked Sendable {
         try query("SELECT \(Self.columns) FROM files WHERE root_id=?1 AND rel_path=?2", [.text(root), .text(rel)], Self.record).first
     }
 
-    public func isUploaded(hash: String) throws -> Bool {
-        try query("SELECT 1 FROM uploaded_hashes WHERE hash=?1", [.text(hash)], { _ in true }).first ?? false
-    }
-
     /// Relative paths of known files under `prefix` ("" means the whole root).
     public func relPaths(root: String, under prefix: String) throws -> [String] {
         let all = try query("SELECT rel_path FROM files WHERE root_id=?1", [.text(root)], { Self.text($0, 0) ?? "" })
@@ -132,6 +129,12 @@ public final class StateStore: @unchecked Sendable {
     public func filesReadyToUpload(now: Double, maxAttempts: Int) throws -> [FileRecord] {
         try query("SELECT \(Self.columns) FROM files WHERE hash IS NOT NULL AND \(Self.eligible) ORDER BY updated_at, rel_path",
                   [.int(Int64(maxAttempts)), .double(now)], Self.record)
+    }
+
+    /// Files that failed but will be retried automatically (attempts left).
+    public func awaitingRetryCount(maxAttempts: Int) throws -> Int {
+        try query("SELECT COUNT(*) FROM files WHERE status='error' AND attempts < ?1", [.int(Int64(maxAttempts))],
+                  { Int(sqlite3_column_int64($0, 0)) }).first ?? 0
     }
 
     public func recentErrors(limit: Int) throws -> [FileRecord] {

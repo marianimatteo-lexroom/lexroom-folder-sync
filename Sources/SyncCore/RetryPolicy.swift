@@ -1,6 +1,6 @@
 import Foundation
 
-/// Exponential backoff with jitter.
+/// Exponential backoff with jitter. The engine uses it for the persisted per-file cooldown.
 public struct RetryPolicy: Sendable {
     public var maxAttempts: Int
     public var baseDelay: TimeInterval
@@ -18,22 +18,5 @@ public struct RetryPolicy: Sendable {
     public func delay(afterAttempt n: Int, random: Double = Double.random(in: 0...1)) -> TimeInterval {
         let exp = min(baseDelay * pow(2, Double(max(0, n - 1))), maxDelay)
         return max(0, exp * (1 + jitter * (random * 2 - 1)))
-    }
-
-    /// Runs `operation`, retrying only `UploadError.transient` failures.
-    public func run<T>(
-        sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1e9)) },
-        operation: () async throws -> T
-    ) async throws -> T {
-        var attempt = 1
-        while true {
-            do {
-                return try await operation()
-            } catch let error as UploadError {
-                guard case .transient = error, attempt < maxAttempts else { throw error }
-                try await sleep(delay(afterAttempt: attempt))
-                attempt += 1
-            }
-        }
     }
 }

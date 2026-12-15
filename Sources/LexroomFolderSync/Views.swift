@@ -22,7 +22,6 @@ struct MenuContent: View {
         Button("Rescan now") { model.rescanNow() }
         Divider()
         Button("Open settings…") { show("settings") }
-        Button("View recent errors…") { show("errors") }
         Divider()
         Button("Quit") { NSApplication.shared.terminate(nil) }
     }
@@ -43,13 +42,22 @@ struct MenuContent: View {
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var tokenInput = ""
+    @State private var endpointInput: String
+
+    init(model: AppModel) {
+        self.model = model
+        _endpointInput = State(initialValue: model.endpoint)
+    }
 
     var body: some View {
         Form {
             Section("Lexroom") {
-                TextField("Endpoint URL", text: $model.endpoint, prompt: Text("https://api.example.com"))
+                TextField("Endpoint URL", text: $endpointInput, prompt: Text("https://api.example.com"))
+                    .onSubmit { model.saveEndpoint(endpointInput) }
                 SecureField("API token", text: $tokenInput, prompt: Text(model.hasToken ? "Saved in Keychain (enter a new one to replace)" : "Paste token"))
                 HStack {
+                    Button("Save endpoint") { model.saveEndpoint(endpointInput) }
+                        .disabled(endpointInput.trimmingCharacters(in: .whitespaces) == model.endpoint)
                     Button("Save token") { model.saveToken(tokenInput); tokenInput = "" }
                         .disabled(tokenInput.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Remove token") { model.removeToken() }.disabled(!model.hasToken)
@@ -71,42 +79,9 @@ struct SettingsView: View {
                 }
                 Button("Add folder…") { model.chooseFolders() }
             }
-            Section("Rescan") {
-                Stepper("Full rescan every \(model.rescanMinutes) min", value: $model.rescanMinutes, in: 1...240)
-                Text("Network shares often miss file events, so a periodic rescan is the safety net.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 520)
-    }
-}
-
-struct ErrorsView: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        VStack(alignment: .leading) {
-            if model.recentErrors.isEmpty {
-                Text("No errors.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(Array(model.recentErrors.enumerated()), id: \.offset) { item in
-                    let rec = item.element
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(rec.relPath).font(.headline)
-                        Text(rec.lastError ?? "Unknown error").font(.caption)
-                        Text("Attempts: \(rec.attempts)").font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            HStack {
-                Spacer()
-                Button("Retry all") { model.rescanNow() }
-            }
-            .padding([.horizontal, .bottom])
-        }
-        .frame(width: 560, height: 380)
-        .task { await model.refresh() }
+        .frame(width: 520, height: 420)
     }
 }
 #endif

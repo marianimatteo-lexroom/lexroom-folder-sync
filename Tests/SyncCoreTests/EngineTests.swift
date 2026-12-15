@@ -5,7 +5,6 @@ final class EngineTests: XCTestCase {
     private func makeEngine(_ dir: TestDir, uploader: MockUploader, configure: (inout SyncConfig) -> Void = { _ in }) async throws -> (SyncEngine, StateStore) {
         var config = SyncConfig()
         config.stabilityWindow = 0
-        config.retry = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0, jitter: 0)
         config.cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 0, maxDelay: 0, jitter: 0)
         configure(&config)
         let store = try StateStore(path: ":memory:")
@@ -36,7 +35,7 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(memoria.size, 7)
     }
 
-    func testUnchangedFilesAreNotResentAndRenameMoveAndCopyAreDeduped() async throws {
+    func testUnchangedPathIsNotResentButRenameMoveAndCopyAreSentWithTheirOwnPath() async throws {
         let dir = try TestDir()
         try dir.write("Rossi/a.pdf", "same-content")
         let up = MockUploader()
@@ -45,14 +44,16 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(up.uploaded.count, 1)
 
         _ = await engine.runUntilSettled(timeout: 10)
-        XCTAssertEqual(up.uploaded.count, 1, "unchanged file must not be re-sent")
+        XCTAssertEqual(up.uploaded.count, 1, "unchanged path (same hash, size, mtime) must not be re-sent")
 
         try FileManager.default.moveItem(atPath: dir.path + "/Rossi/a.pdf", toPath: dir.path + "/Rossi/renamed.pdf")
         try FileManager.default.createDirectory(atPath: dir.path + "/Bianchi", withIntermediateDirectories: true)
         try FileManager.default.moveItem(atPath: dir.path + "/Rossi/renamed.pdf", toPath: dir.path + "/Bianchi/moved.pdf")
         try dir.write("Bianchi/copy.pdf", "same-content")
         let stats = await engine.runUntilSettled(timeout: 10)
-        XCTAssertEqual(up.uploaded.count, 1, "rename, move and copy share the hash and must not be re-sent")
+        XCTAssertEqual(up.names, ["Bianchi/copy.pdf", "Bianchi/moved.pdf", "Rossi/a.pdf"], "each new path is sent")
+        XCTAssertEqual(Set(up.uploaded.map(\.sha256)).count, 1, "same bytes, sent under different paths")
+        XCTAssertEqual(up.uploaded.filter { $0.relPath.hasPrefix("Bianchi/") }.map(\.clientOrMatter), ["Bianchi", "Bianchi"])
         XCTAssertEqual(stats.indexed, 2); XCTAssertEqual(stats.uploaded, 2); XCTAssertEqual(stats.pending, 0)
     }
 
@@ -100,7 +101,7 @@ final class EngineTests: XCTestCase {
         up.failures["broken.pdf"] = [.permanent("HTTP 422 bad")]
         let (engine, store) = try await makeEngine(dir, uploader: up)
         let stats = await engine.runUntilSettled(timeout: 10)
-        XCTAssertEqual(up.names, ["Rossi/flaky.pdf"], "flaky succeeded on the 3rd try inside the retry policy")
+        XCTAssertEqual(up.names, ["Rossi/flaky.pdf"], "flaky succeeded on the 3rd attempt via the engine cooldown")
         XCTAssertEqual(stats.uploaded, 1); XCTAssertEqual(stats.errored, 1)
         let err = try XCTUnwrap(try store.recentErrors(limit: 1).first)
         XCTAssertEqual(err.relPath, "Rossi/broken.pdf")
@@ -164,6 +165,54 @@ final class EngineTests: XCTestCase {
         await engine.handleChanges(rootID: "r1", paths: [dir.path + "/Verdi", newFile, dir.path + "/Verdi/.DS_Store"])
         _ = await engine.process(); await engine.process()
         XCTAssertEqual(up.names, ["Rossi/a.pdf", "Verdi/new.pdf"])
+    }
+
+    func testCredentialsChangedResendsEverythingToTheNewServer() async throws {
+        let dir = try TestDir()
+        try dir.write("Rossi/a.pdf", "a"); try dir.write("Verdi/b.pdf", "b")
+        let up = MockUploader()
+        let (engine, _) = try await makeEngine(dir, uploader: up)
+        _ = await engine.runUntilSettled(timeout: 5)
+        XCTAssertEqual(up.uploaded.count, 2)
+        _ = await engine.runUntilSettled(timeout: 5)
+        XCTAssertEqual(up.uploaded.count, 2, "nothing changes without a settings change")
+
+        await engine.credentialsChanged()
+        let reset = await engine.stats()
+        XCTAssertEqual(reset.uploaded, 0); XCTAssertEqual(reset.pending, 2); XCTAssertEqual(reset.indexed, 2)
+        _ = await engine.runUntilSettled(timeout: 5)
+        XCTAssertEqual(up.names, ["Rossi/a.pdf", "Rossi/a.pdf", "Verdi/b.pdf", "Verdi/b.pdf"])
+        let after = await engine.stats()
+        XCTAssertEqual(after.uploaded, 2)
+    }
+
+    func testRejectedTokenStopsAllRequestsUntilRescanOrCredentialsChange() async throws {
+        let dir = try TestDir()
+        for i in 0..<6 { try dir.write("Rossi/f\(i).pdf", "content \(i)") }
+        let up = MockUploader(); up.always = .unauthorized("Server rejected the API token (HTTP 401)")
+        let (engine, store) = try await makeEngine(dir, uploader: up)
+        let first = await engine.runUntilSettled(timeout: 5)
+        XCTAssertNotNil(first.globalError)
+        let afterFirst = up.calls
+        XCTAssertGreaterThanOrEqual(afterFirst, 1)
+        XCTAssertLessThanOrEqual(afterFirst, 3, "at most the requests already in flight when the first 401 arrived")
+
+        for _ in 0..<5 { await engine.process() }
+        XCTAssertEqual(up.calls, afterFirst, "no requests while the token is rejected")
+        XCTAssertEqual(try store.counts().errored, 0, "files are not penalised for a bad token")
+
+        await engine.rescanNow()
+        XCTAssertGreaterThan(up.calls, afterFirst, "Rescan now lifts the block and tries again")
+        let blockedAgain = await engine.stats()
+        XCTAssertNotNil(blockedAgain.globalError)
+
+        up.always = nil
+        await engine.credentialsChanged()
+        let cleared = await engine.stats()
+        XCTAssertNil(cleared.globalError)
+        _ = await engine.runUntilSettled(timeout: 5)
+        XCTAssertEqual(up.uploaded.count, 6)
+
     }
 
     func testRespectsConcurrencyLimit() async throws {

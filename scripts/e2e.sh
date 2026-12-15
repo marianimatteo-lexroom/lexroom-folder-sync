@@ -18,13 +18,15 @@ step() { printf '\n== %s\n' "$*"; }
 fail() { echo "E2E FAILED: $*" >&2; echo "--- server log"; tail -20 "$SERVER_LOG"; exit 1; }
 docs() { curl -s -H "Authorization: Bearer $LEXROOM_MOCK_TOKEN" "http://127.0.0.1:$PORT/v1/documents"; }
 count() { docs | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'; }
+sources() { docs | python3 -c 'import json,sys; print(sum(len(d["sources"]) for d in json.load(sys.stdin).values()))'; }
+has_source() { docs | python3 -c 'import json,sys; p=sys.argv[1]; print(any(s["relative_path"]==p for d in json.load(sys.stdin).values() for s in d["sources"]))' "$1"; }
 tree_sum() { (cd "$ROOT" && find . -type f -print0 | sort -z | xargs -0 sha256sum 2>/dev/null; find . -printf '%p %s %T@\n' | sort) | sha256sum | cut -d' ' -f1; }
 
 step "build"
 swift build --product synccli 2>&1 | tail -1
 CLI=.build/debug/synccli
 
-step "start mock server on :$PORT (fails the first attempt per document)"
+step "start mock server on :$PORT (fails the first attempt per path)"
 mock-server/.venv/bin/uvicorn --app-dir mock-server app:app --port "$PORT" --log-level info >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 40); do curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break; sleep 0.25; done
@@ -44,13 +46,17 @@ step "1) wrong token is rejected and nothing is stored"
 if LEXROOM_API_TOKEN=wrong "$CLI" --root "$ROOT" --endpoint "http://127.0.0.1:$PORT" --state "$WORK/bad.sqlite" --stability 1 --once; then
   fail "wrong token should exit non-zero"; fi
 [ "$(count)" = "0" ] || fail "documents stored with a wrong token"
+REJECTED="$(grep -c ' 401 ' "$SERVER_LOG" || true)"
+[ "$REJECTED" -ge 1 ] && [ "$REJECTED" -le 3 ] || fail "a rejected token must stop uploads after at most 3 in-flight requests (saw $REJECTED)"
+echo "server saw $REJECTED rejected request(s); the client stopped uploading"
 
 step "2) first full scan with the right token"
 export LEXROOM_API_TOKEN="$LEXROOM_MOCK_TOKEN"
 "$CLI" --root "$ROOT" --endpoint "http://127.0.0.1:$PORT" --state "$STATE" --stability 1 --once
 [ "$(count)" = "4" ] || fail "expected 4 documents, got $(count)"
+[ "$(sources)" = "4" ] || fail "expected 4 sources, got $(sources)"
 
-step "3) second scan: unchanged files are not re-sent"
+step "3) second scan: unchanged paths are not re-sent"
 OUT="$("$CLI" --root "$ROOT" --endpoint "http://127.0.0.1:$PORT" --state "$STATE" --stability 1 --once)"; echo "$OUT"
 echo "$OUT" | grep -q "uploaded " && fail "unexpected re-upload" || true
 [ "$(count)" = "4" ] || fail "count changed"
@@ -59,7 +65,7 @@ step "3b) the sync client left the watched folder byte-for-byte and mtime-for-mt
 [ "$(tree_sum)" = "$BEFORE" ] || fail "watched folder was modified by the client"
 echo "unchanged ($BEFORE)"
 
-step "4) watch mode: new file, rename, move + copy, modification (rescan every 3s)"
+step "4) watch mode: new file, rename, copy to another folder, modification (rescan every 3s)"
 "$CLI" --root "$ROOT" --endpoint "http://127.0.0.1:$PORT" --state "$STATE" --stability 1 --poll 3 >"$WORK/watch.log" 2>&1 &
 WATCH_PID=$!
 sleep 4
@@ -70,15 +76,19 @@ printf ' integrazione' >>"$ROOT/Rossi vs Bianchi/memoria.docx"
 sleep 12
 kill "$WATCH_PID"; WATCH_PID=
 cat "$WORK/watch.log"
-# 4 initial + nuovo.pdf + modified memoria.docx = 6. Rename and copy are deduped by hash.
+# Unique bytes: 4 initial + nuovo.pdf + modified memoria.docx = 6.
+# Every path is sent: the rename and the copy add a source to existing bytes, so 4 + 4 = 8 sources.
 [ "$(count)" = "6" ] || fail "expected 6 documents, got $(count)"
+[ "$(sources)" = "8" ] || fail "expected 8 sources, got $(sources)"
+[ "$(has_source 'Verdi SRL/email-rinominata.eml')" = "True" ] || fail "renamed path was not sent"
+[ "$(has_source 'Archivio/memoria-copia.docx')" = "True" ] || fail "copy at another path was not sent"
 
 step "5) server index grouped by client/matter (HTML page)"
 curl -s "http://127.0.0.1:$PORT/" | python3 -c '
 import re,sys
 h=sys.stdin.read()
 print(re.search(r"\d+ unique document", h).group(0))
-for m in re.findall(r"<h2>(.*?) <small>\((\d+)\)", h): print("  ", m[0], "->", m[1], "doc(s)")'
+for m in re.findall(r"<h2>(.*?) <small>\((\d+)\)", h): print("  ", m[0], "->", m[1], "path(s)")'
 
 step "6) no stray files were created in the watched folder by the client"
 find "$ROOT" -type f | sed "s|$ROOT/||" | sort >"$WORK/files.txt"

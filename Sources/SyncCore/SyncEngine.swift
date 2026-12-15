@@ -3,7 +3,7 @@ import Foundation
 public struct SyncConfig: Sendable {
     /// A file must keep the same size and mtime for this long before it is hashed.
     public var stabilityWindow: TimeInterval = 5
-    /// Periodic full rescan; the fallback for network shares where FSEvents is unreliable.
+    /// Periodic full rescan (fixed 5 minutes); the fallback for network shares where FSEvents is unreliable.
     public var rescanInterval: TimeInterval = 300
     /// Parallel hash/upload workers (clamped to 1...3).
     public var concurrency = 3
@@ -11,8 +11,7 @@ public struct SyncConfig: Sendable {
     public var tick: TimeInterval = 2
     /// After this many failed attempts a file stays in "error" until Rescan now or until it changes.
     public var maxAttempts = 10
-    public var retry = RetryPolicy()
-    /// Delay between engine-level retries of failed files (30s, 60s, 120s ... up to 1h).
+    /// Delay between retries of failed files, the only retry layer (30s, 60s, 120s ... up to 1h).
     public var cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 30, maxDelay: 3600, jitter: 0)
     public init() {}
 }
@@ -72,7 +71,6 @@ public actor SyncEngine {
         notify()
     }
 
-    public func setRescanInterval(_ seconds: TimeInterval) { config.rescanInterval = max(10, seconds) }
     func isScanDue() -> Bool { now() >= nextScan }
     public func setOnUpdate(_ handler: (@Sendable () -> Void)?) { onUpdate = handler }
     public func pause() { paused = true; notify() }
@@ -98,6 +96,13 @@ public actor SyncEngine {
         }
     }
 
+    /// Endpoint or token changed: forget what was uploaded (everything is sent again) and lift a token block.
+    public func credentialsChanged() {
+        try? store.resetUploaded()
+        globalError = nil
+        notify()
+    }
+
     /// "Rescan now": retry failed files and walk every root again.
     public func rescanNow() async {
         try? store.resetErrors()
@@ -119,7 +124,8 @@ public actor SyncEngine {
     public func recentErrors(limit: Int = 50) -> [FileRecord] { (try? store.recentErrors(limit: limit)) ?? [] }
 
     /// Scans, then processes until nothing is runnable. Used by the CLI and tests.
-    public func runUntilSettled(timeout: TimeInterval = 120) async -> SyncStats {
+    /// With `waitForRetries`, files in their retry cooldown count as unsettled (the CLI uses this).
+    public func runUntilSettled(timeout: TimeInterval = 120, waitForRetries: Bool = false) async -> SyncStats {
         let deadline = now().addingTimeInterval(timeout)
         await scanAll()
         while now() < deadline {
@@ -127,7 +133,8 @@ public actor SyncEngine {
             let t = now().timeIntervalSince1970
             let hashing = (try? store.filesNeedingHash(now: t, maxAttempts: config.maxAttempts))?.count ?? 0
             let uploading = (try? store.filesReadyToUpload(now: t, maxAttempts: config.maxAttempts))?.count ?? 0
-            if (hashing == 0 && uploading == 0) || globalError != nil { break }
+            let waiting = waitForRetries ? ((try? store.awaitingRetryCount(maxAttempts: config.maxAttempts)) ?? 0) : 0
+            if (hashing == 0 && uploading == 0 && waiting == 0) || globalError != nil { break }
             try? await sleepFn(min(0.5, config.tick))
         }
         return stats()
@@ -266,8 +273,6 @@ public actor SyncEngine {
             switch outcome {
             case .ok(let rec, let hash):
                 try? self.store.setHash(root: rec.rootID, rel: rec.relPath, hash: hash, now: t)
-                // Same content already uploaded (copy, rename or move): never re-send.
-                if (try? self.store.isUploaded(hash: hash)) == true { try? self.store.markHashUploaded(hash, now: t) }
             case .changed(let rec):
                 self.seen[self.key(rec.rootID, rec.relPath)] = nil
             case .failed(let rec, let message):
@@ -278,21 +283,19 @@ public actor SyncEngine {
         })
     }
 
+    /// Every path is uploaded with its own metadata; only an unchanged path (same hash, size, mtime) is skipped.
     private func uploadPending() async {
+        guard globalError == nil else { return }
         let t = now().timeIntervalSince1970
         guard let ready = try? store.filesReadyToUpload(now: t, maxAttempts: config.maxAttempts) else { return }
-        // One upload per distinct content hash; other paths with the same hash are marked on success.
-        var seenHashes = Set<String>()
-        let reps = ready.filter { $0.hash.map { seenHashes.insert($0).inserted } ?? false }
         let abort = AbortFlag()
 
         enum Result: Sendable {
-            case done(String, UploadOutcome), failed(FileRecord, UploadError), changed(FileRecord), missing(FileRecord), skipped
+            case done(FileRecord, UploadOutcome), failed(FileRecord, UploadError), changed(FileRecord), missing(FileRecord), skipped
         }
-        let uploader = self.uploader, retry = config.retry, sleepFn = self.sleepFn
+        let uploader = self.uploader
         let rootsSnapshot = roots
-        var consecutiveTransient = 0
-        await boundedRun(reps, limit: limit(), work: { rec -> Result in
+        await boundedRun(ready, limit: limit(), work: { rec -> Result in
             guard !abort.isSet, let root = rootsSnapshot[rec.rootID], let hash = rec.hash else { return .skipped }
             let abs = root.path + "/" + rec.relPath
             guard let meta = FileMeta.lstat(path: abs), meta.kind == .file else { return .missing(rec) }
@@ -301,10 +304,13 @@ public actor SyncEngine {
                 absolutePath: abs, rootName: root.name, relPath: rec.relPath, clientOrMatter: clientOrMatter(forRelativePath: rec.relPath),
                 sha256: hash, size: rec.size, mtime: rec.mtime, filename: (rec.relPath as NSString).lastPathComponent)
             do {
-                return .done(hash, try await retry.run(sleep: sleepFn) { try await uploader.upload(request) })
+                return .done(rec, try await uploader.upload(request))
             } catch let e as UploadError {
-                if case .unauthorized = e { abort.set() }
-                if case .notConfigured = e { abort.set() }
+                // A rejected token or missing configuration stops the rest of this batch too.
+                switch e {
+                case .unauthorized, .notConfigured: abort.set()
+                default: break
+                }
                 return .failed(rec, e)
             } catch {
                 return .failed(rec, .transient(error.localizedDescription))
@@ -312,28 +318,23 @@ public actor SyncEngine {
         }, handle: { result in
             let t = self.now().timeIntervalSince1970
             switch result {
-            case .done(let hash, let outcome):
-                consecutiveTransient = 0
-                self.globalError = nil
-                try? self.store.markHashUploaded(hash, now: t)
+            case .done(let rec, let outcome):
+                guard let hash = rec.hash else { return }
+                try? self.store.markFileUploaded(root: rec.rootID, rel: rec.relPath, hash: hash, now: t)
                 try? self.store.setMeta("last_sync", String(t))
-                self.log("uploaded \(hash.prefix(12)) (\(outcome))")
+                self.log("uploaded \(hash.prefix(12)) \(rec.relPath) (\(outcome))")
             case .failed(let rec, let error):
                 guard let hash = rec.hash else { return }
                 switch error {
                 case .unauthorized(let m), .notConfigured(let m):
                     self.globalError = m
                 case .permanent(let m):
-                    try? self.store.markHashError(hash, message: m, attempts: self.config.maxAttempts, nextAttemptAt: 0, now: t)
+                    try? self.store.markUploadError(root: rec.rootID, rel: rec.relPath, hash: hash, message: m,
+                                                    attempts: self.config.maxAttempts, nextAttemptAt: 0, now: t)
                 case .transient(let m):
                     let attempts = rec.attempts + 1
-                    try? self.store.markHashError(hash, message: m, attempts: attempts,
-                                                  nextAttemptAt: t + self.config.cooldown.delay(afterAttempt: attempts), now: t)
-                    consecutiveTransient += 1
-                    if consecutiveTransient >= 3 {
-                        abort.set()
-                        self.globalError = "Server unreachable: \(m)"
-                    }
+                    try? self.store.markUploadError(root: rec.rootID, rel: rec.relPath, hash: hash, message: m, attempts: attempts,
+                                                    nextAttemptAt: t + self.config.cooldown.delay(afterAttempt: attempts), now: t)
                 }
             case .changed(let rec):
                 if let root = self.roots[rec.rootID], let meta = FileMeta.lstat(path: root.path + "/" + rec.relPath) {

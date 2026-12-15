@@ -15,24 +15,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var stats = SyncStats()
     @Published private(set) var folders: [StoredFolder] = []
     @Published private(set) var unavailableFolderIDs: Set<String> = []
-    @Published private(set) var recentErrors: [FileRecord] = []
     @Published private(set) var hasToken = KeychainTokenStore.read() != nil
     @Published var message: String?
 
-    @Published var endpoint: String {
-        didSet { UserDefaults.standard.set(endpoint, forKey: Keys.endpoint) }
-    }
-    @Published var rescanMinutes: Int {
-        didSet {
-            UserDefaults.standard.set(rescanMinutes, forKey: Keys.rescanMinutes)
-            let seconds = Double(rescanMinutes) * 60
-            Task { [engine] in await engine.setRescanInterval(seconds) }
-        }
-    }
+    @Published private(set) var endpoint: String
 
     private enum Keys {
         static let endpoint = "endpoint"
-        static let rescanMinutes = "rescanMinutes"
         static let folders = "folders"
     }
 
@@ -43,9 +32,6 @@ final class AppModel: ObservableObject {
     init() {
         let defaults = UserDefaults.standard
         endpoint = defaults.string(forKey: Keys.endpoint) ?? ""
-        let savedMinutes = defaults.integer(forKey: Keys.rescanMinutes)
-        let initialMinutes = savedMinutes > 0 ? savedMinutes : 5
-        rescanMinutes = initialMinutes
 
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LexroomFolderSync", isDirectory: true)
@@ -55,9 +41,7 @@ final class AppModel: ObservableObject {
             endpoint: { UserDefaults.standard.string(forKey: "endpoint") },
             token: { KeychainTokenStore.read() },
             tempDirectory: support.appendingPathComponent("tmp", isDirectory: true))
-        var config = SyncConfig()
-        config.rescanInterval = Double(initialMinutes) * 60
-        engine = SyncEngine(config: config, store: store, uploader: uploader)
+        engine = SyncEngine(store: store, uploader: uploader)
 
         if let data = defaults.data(forKey: Keys.folders), let saved = try? JSONDecoder().decode([StoredFolder].self, from: data) {
             folders = saved
@@ -95,7 +79,20 @@ final class AppModel: ObservableObject {
 
     func refresh() async {
         stats = await engine.stats()
-        recentErrors = await engine.recentErrors(limit: 100)
+    }
+
+    /// A different endpoint means a different server: everything is uploaded again.
+    func saveEndpoint(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != endpoint else { return }
+        endpoint = trimmed
+        UserDefaults.standard.set(trimmed, forKey: Keys.endpoint)
+        message = "Endpoint saved. Everything will be uploaded again."
+        credentialsChanged()
+    }
+
+    private func credentialsChanged() {
+        Task { [self] in await engine.credentialsChanged(); await refresh() }
     }
 
     func saveToken(_ token: String) {
@@ -104,7 +101,8 @@ final class AppModel: ObservableObject {
         do {
             try KeychainTokenStore.save(trimmed)
             hasToken = true
-            message = "Token saved to the Keychain."
+            message = "Token saved to the Keychain. Everything will be uploaded again."
+            credentialsChanged()
         } catch {
             message = "Could not save token: \(error.localizedDescription)"
         }
@@ -114,6 +112,7 @@ final class AppModel: ObservableObject {
         KeychainTokenStore.delete()
         hasToken = false
         message = "Token removed."
+        credentialsChanged()
     }
 
     func chooseFolders() {

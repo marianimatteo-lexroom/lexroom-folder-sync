@@ -59,3 +59,26 @@ def test_html_escapes_and_fail_first(client, monkeypatch):
     assert post(client, content=b"flaky", path="F/f.pdf", matter="F").status_code == 503
     assert post(client, content=b"flaky", path="F/f.pdf", matter="F").status_code == 503
     assert post(client, content=b"flaky", path="F/f.pdf", matter="F").status_code == 201
+
+
+def test_same_bytes_at_another_path_appends_source_and_resend_updates_it(client):
+    assert post(client).status_code == 201
+    assert post(client, path="Bianchi/copy.pdf", matter="Bianchi").status_code == 200
+    assert post(client, path="Bianchi/moved.pdf", matter="Bianchi").status_code == 200
+    # same path again (e.g. only mtime changed): still one source for that path
+    assert post(client, path="Bianchi/moved.pdf", matter="Bianchi").status_code == 200
+    digest = hashlib.sha256(b"hello").hexdigest()
+    docs = client.get("/v1/documents", headers={"Authorization": f"Bearer {TOKEN}"}).json()
+    assert len(docs) == 1
+    assert sorted(s["relative_path"] for s in docs[digest]["sources"]) == ["Bianchi/copy.pdf", "Bianchi/moved.pdf", "Rossi/a.pdf"]
+    page = client.get("/").text
+    assert "Clienti / Rossi" in page and "Clienti / Bianchi" in page
+    assert "1 unique document(s)" in page
+
+
+def test_fail_first_is_per_path(client, monkeypatch):
+    monkeypatch.setenv("MOCK_FAIL_FIRST", "1")
+    assert post(client, content=b"same", path="A/a.pdf", matter="A").status_code == 503
+    assert post(client, content=b"same", path="B/b.pdf", matter="B").status_code == 503
+    assert post(client, content=b"same", path="A/a.pdf", matter="A").status_code == 201
+    assert post(client, content=b"same", path="B/b.pdf", matter="B").status_code == 200

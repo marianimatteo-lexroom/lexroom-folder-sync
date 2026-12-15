@@ -35,11 +35,13 @@ final class TestDir {
 final class MockUploader: Uploading, @unchecked Sendable {
     private let lock = NSLock()
     private(set) var uploaded: [UploadRequest] = []
+    private(set) var calls = 0
     var failures: [String: [UploadError]] = [:]   // by filename, consumed in order
     var always: UploadError?
 
     func upload(_ request: UploadRequest) async throws -> UploadOutcome {
         lock.lock(); defer { lock.unlock() }
+        calls += 1
         if let always { throw always }
         if var queue = failures[request.filename], !queue.isEmpty {
             let e = queue.removeFirst(); failures[request.filename] = queue; throw e

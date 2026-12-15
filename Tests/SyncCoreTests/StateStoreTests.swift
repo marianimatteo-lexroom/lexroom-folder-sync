@@ -2,25 +2,31 @@ import XCTest
 @testable import SyncCore
 
 final class StateStoreTests: XCTestCase {
-    func testUpsertCountsAndHashDedupe() throws {
+    func testPathsAreUploadedIndependentlyEvenWithSameHash() throws {
         let s = try StateStore(path: ":memory:")
         try s.upsertObserved(root: "r", rel: "A/a.pdf", size: 10, mtime: 1, now: 100)
         try s.upsertObserved(root: "r", rel: "A/copy.pdf", size: 10, mtime: 1, now: 100)
         XCTAssertEqual(try s.counts().pending, 2)
         try s.setHash(root: "r", rel: "A/a.pdf", hash: "h1", now: 101)
         try s.setHash(root: "r", rel: "A/copy.pdf", hash: "h1", now: 101)
-        XCTAssertFalse(try s.isUploaded(hash: "h1"))
-        try s.markHashUploaded("h1", now: 102)
-        XCTAssertTrue(try s.isUploaded(hash: "h1"))
-        let c = try s.counts()
-        XCTAssertEqual(c.uploaded, 2); XCTAssertEqual(c.pending, 0); XCTAssertEqual(c.indexed, 2)
+        XCTAssertEqual(try s.filesReadyToUpload(now: 200, maxAttempts: 10).count, 2, "same hash, two paths, two uploads")
+        try s.markFileUploaded(root: "r", rel: "A/a.pdf", hash: "h1", now: 102)
+        var c = try s.counts()
+        XCTAssertEqual(c.uploaded, 1); XCTAssertEqual(c.pending, 1)
+        try s.markFileUploaded(root: "r", rel: "A/copy.pdf", hash: "stale", now: 103)
+        c = try s.counts()
+        XCTAssertEqual(c.uploaded, 1, "a result for a different hash must not mark the path uploaded")
+        try s.resetUploaded()
+        c = try s.counts()
+        XCTAssertEqual(c.uploaded, 0); XCTAssertEqual(c.pending, 2)
+        XCTAssertEqual(try s.file(root: "r", rel: "A/a.pdf")?.hash, "h1", "hashes are kept, only upload state is cleared")
     }
 
     func testChangedFileIsResetAndErrorBackoff() throws {
         let s = try StateStore(path: ":memory:")
         try s.upsertObserved(root: "r", rel: "a.pdf", size: 1, mtime: 1, now: 0)
         try s.setHash(root: "r", rel: "a.pdf", hash: "h", now: 0)
-        try s.markHashError("h", message: "boom", attempts: 1, nextAttemptAt: 500, now: 10)
+        try s.markUploadError(root: "r", rel: "a.pdf", hash: "h", message: "boom", attempts: 1, nextAttemptAt: 500, now: 10)
         XCTAssertEqual(try s.filesReadyToUpload(now: 100, maxAttempts: 10).count, 0, "backing off")
         XCTAssertEqual(try s.filesReadyToUpload(now: 600, maxAttempts: 10).count, 1)
         XCTAssertEqual(try s.filesReadyToUpload(now: 600, maxAttempts: 1).count, 0, "attempts exhausted")

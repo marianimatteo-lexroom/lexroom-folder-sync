@@ -86,7 +86,7 @@ do {
     var config = SyncConfig()
     config.stabilityWindow = stability
     config.rescanInterval = poll
-    config.retry = RetryPolicy(maxAttempts: 4, baseDelay: 0.5, maxDelay: 5)
+    config.cooldown = RetryPolicy(maxAttempts: .max, baseDelay: 0.5, maxDelay: 5, jitter: 0)
     let engine = SyncEngine(config: config, store: store, uploader: uploader, log: { print("[\(stamp())] \($0)") })
 
     let watched = roots.map { path -> WatchedRoot in
@@ -96,7 +96,7 @@ do {
     await engine.setRoots(watched)
 
     if once {
-        let stats = await engine.runUntilSettled()
+        let stats = await engine.runUntilSettled(waitForRetries: true)
         print("[\(stamp())] settled: \(describe(stats))")
         for e in await engine.recentErrors(limit: 10) { print("  error: \(e.relPath): \(e.lastError ?? "")") }
         exit(stats.errored == 0 && stats.globalError == nil ? 0 : 1)

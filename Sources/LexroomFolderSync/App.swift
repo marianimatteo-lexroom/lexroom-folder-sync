@@ -25,10 +25,6 @@ struct LexroomFolderSyncApp: App {
         Window("Lexroom Folder Sync Settings", id: "settings") {
             SettingsView(model: model)
         }
-
-        Window("Recent errors", id: "errors") {
-            ErrorsView(model: model)
-        }
     }
 }
 #else

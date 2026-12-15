@@ -1,6 +1,6 @@
 """Mock Lexroom ingestion server for the Folder Sync prototype.
 
-POST /v1/ingest   multipart upload, Bearer auth, deduped by SHA-256
+POST /v1/ingest   multipart upload, Bearer auth; bytes deduped by SHA-256, every path recorded as a source
 GET  /            HTML page listing received documents grouped by client/matter
 GET  /v1/documents  JSON index
 GET  /healthz
@@ -8,7 +8,7 @@ GET  /healthz
 Config (environment):
   LEXROOM_MOCK_TOKEN   required. The bearer token the server accepts.
   MOCK_DATA_DIR        where files and index.json are stored (default ./data)
-  MOCK_FAIL_FIRST      fail the first N attempts of every hash with HTTP 503 (to demo client retries)
+  MOCK_FAIL_FIRST      fail the first N attempts of every (hash, root, path) with HTTP 503 (to demo client retries)
 """
 import hashlib
 import hmac
@@ -74,13 +74,14 @@ async def ingest(
     idempotency_key: str | None = Header(default=None),
 ):
     sha256 = sha256.lower()
+    attempt_key = f"{sha256}|{root_folder}|{relative_path}"
     if idempotency_key is not None and idempotency_key.lower() != sha256:
         raise HTTPException(400, "Idempotency-Key must equal the sha256 field")
 
     fail_first = int(os.environ.get("MOCK_FAIL_FIRST", "0"))
     with _lock:
-        _attempts[sha256] += 1
-        attempt = _attempts[sha256]
+        _attempts[attempt_key] += 1
+        attempt = _attempts[attempt_key]
     if attempt <= fail_first:
         raise HTTPException(503, f"simulated outage (attempt {attempt} of {fail_first})", headers={"Retry-After": "1"})
 
@@ -104,9 +105,14 @@ async def ingest(
             index = _load_index()
             doc = index.get(sha256)
             if doc is not None:
-                if entry_path not in doc["sources"]:
+                # Same bytes, possibly another client/matter or path: keep one copy, record every source.
+                same = [i for i, src in enumerate(doc["sources"])
+                        if (src["root_folder"], src["relative_path"]) == (root_folder, relative_path)]
+                if same:
+                    doc["sources"][same[0]] = entry_path
+                else:
                     doc["sources"].append(entry_path)
-                    _save_index(index)
+                _save_index(index)
                 return JSONResponse({"status": "duplicate", "id": sha256}, status_code=200)
             stored = FILES_DIR / sha256[:2] / sha256
             stored.parent.mkdir(parents=True, exist_ok=True)
@@ -134,8 +140,8 @@ def home() -> str:
         index = _load_index()
     groups: dict[tuple[str, str], list[tuple[dict, dict]]] = defaultdict(list)
     for doc in index.values():
-        src = doc["sources"][0]
-        groups[(src["root_folder"], src.get("client_or_matter") or "(files in root)")].append((doc, src))
+        for src in doc["sources"]:
+            groups[(src["root_folder"], src.get("client_or_matter") or "(files in root)")].append((doc, src))
     esc = html.escape
     body = []
     for (root, matter), items in sorted(groups.items()):
@@ -145,7 +151,7 @@ def home() -> str:
             for doc, src in sorted(items, key=lambda x: x[1]["relative_path"])
         )
         body.append(f"<h2>{esc(root)} / {esc(matter)} <small>({len(items)})</small></h2>"
-                    f"<table><tr><th>Path</th><th>Bytes</th><th>SHA-256</th><th>Received (UTC)</th><th>Paths seen</th></tr>{rows}</table>")
+                    f"<table><tr><th>Path</th><th>Bytes</th><th>SHA-256</th><th>Received (UTC)</th><th>Sources</th></tr>{rows}</table>")
     empty = "" if body else "<p>No documents received yet.</p>"
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>Lexroom mock ingestion</title>
 <style>body{{font:14px system-ui;margin:2rem;max-width:960px}}table{{border-collapse:collapse;width:100%;margin-bottom:1.5rem}}
