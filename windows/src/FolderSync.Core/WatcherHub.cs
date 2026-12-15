@@ -18,7 +18,9 @@ public sealed class WatcherHub : IDisposable
         public readonly HashSet<string> Pending = new(StringComparer.Ordinal);
         public Timer? Timer;
         public volatile bool Broken;
-        public void Dispose() { Watcher?.Dispose(); Timer?.Dispose(); }
+        /// <summary>Set (under the hub lock) when the entry is discarded; late watcher callbacks must then do nothing.</summary>
+        public bool Disposed;
+        public void Dispose() { Disposed = true; Watcher?.Dispose(); Timer?.Dispose(); }
     }
 
     private readonly SyncEngine engine;
@@ -92,29 +94,43 @@ public sealed class WatcherHub : IDisposable
 
     private void StartOne(WatchedRoot root, bool recovering)
     {
-        var entry = Build(root);   // may block for a long time on an offline share: no lock held
+        Entry entry;
         var keep = false;
-        lock (gate)
+        try
         {
-            starting.Remove(root.Id);
-            if (!disposed && wanted.TryGetValue(root.Id, out var w) && w.Path == root.Path && !entries.ContainsKey(root.Id))
+            // May block for a long time on an offline share: no lock held. A failure here must not strand the root,
+            // so it becomes an entry without a watcher that Refresh will retry.
+            try { entry = Build(root); }
+            catch (Exception) { entry = new Entry { Root = root }; }
+            lock (gate)
             {
-                entries[root.Id] = entry;
-                keep = true;
+                if (!disposed && wanted.TryGetValue(root.Id, out var w) && w.Path == root.Path && !entries.ContainsKey(root.Id))
+                {
+                    entries[root.Id] = entry;
+                    keep = true;
+                }
+                else
+                {
+                    entry.Dispose();   // under the lock, so a callback already queued on it sees Disposed
+                }
             }
         }
-        if (!keep) { entry.Dispose(); return; }
+        finally
+        {
+            lock (gate) starting.Remove(root.Id);
+        }
         // A watcher that comes back may have missed events while it was away. A watcher that merely failed to start
         // again must not trigger a full rescan every minute.
-        if (recovering && entry.Watcher != null) engine.ScanSoon();
+        if (keep && recovering && entry.Watcher != null) engine.ScanSoon();
     }
 
     private Entry Build(WatchedRoot root)
     {
         var entry = new Entry { Root = root };
+        FileSystemWatcher? w = null;
         try
         {
-            var w = create(root.Path);
+            w = create(root.Path);
             w.IncludeSubdirectories = true;
             w.InternalBufferSize = 64 * 1024;
             w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
@@ -128,6 +144,7 @@ public sealed class WatcherHub : IDisposable
         }
         catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
+            w?.Dispose();
             entry.Watcher = null;
         }
         return entry;
@@ -137,10 +154,17 @@ public sealed class WatcherHub : IDisposable
     {
         lock (gate)
         {
-            if (disposed) return;
+            // A callback that was waiting for this lock may belong to an entry that was discarded meanwhile.
+            if (disposed || entry.Disposed) return;
             entry.Pending.Add(path);
-            entry.Timer ??= new Timer(_ => Flush(entry), null, Timeout.Infinite, Timeout.Infinite);
-            entry.Timer.Change(Debounce, Timeout.InfiniteTimeSpan);
+            try
+            {
+                entry.Timer ??= new Timer(_ => Flush(entry), null, Timeout.Infinite, Timeout.Infinite);
+                entry.Timer.Change(Debounce, Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 

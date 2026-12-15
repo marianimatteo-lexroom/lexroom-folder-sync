@@ -623,4 +623,36 @@ public class EngineTests
         public override void Post(SendOrPostCallback d, object? state) { }
         public override void Send(SendOrPostCallback d, object? state) { }
     }
+
+    [Fact]
+    public async Task AScanSoonRequestedWhileAScanRunsIsNotOverwrittenWhenItFinishes()
+    {
+        using var rig = new Rig();
+        rig.Dir.Write("Rossi/a.pdf", "a");
+        var engine = rig.Engine(new MockUploader());
+        rig.Fs.DenyListing = _ => { engine.ScanSoon(); return false; };   // a watcher overflows during the walk
+        await engine.ScanAllAsync();
+        Assert.True(engine.IsScanDue(), "the next scan must not be pushed 5 minutes out");
+
+        rig.Fs.DenyListing = _ => false;
+        await engine.ScanAllAsync();
+        Assert.False(engine.IsScanDue());
+    }
+
+    [Fact]
+    public async Task AShareThatDropsPartWayThroughTheHashBatchDoesNotTurnTheRestIntoDeletes()
+    {
+        using var rig = new Rig();
+        foreach (var name in new[] { "a", "b", "c" }) rig.Dir.Write($"Rossi/{name}.pdf", name);
+        var engine = rig.Engine(new MockUploader());
+        await engine.ScanAllAsync();            // three rows without a hash
+        File.Delete(rig.Dir.Full("Rossi/a.pdf"));   // really gone, and the root is up when it is checked
+
+        var rootChecks = 0;
+        rig.Fs.DenyMeta = p =>
+            p == rig.Root.Path ? Interlocked.Increment(ref rootChecks) > 1     // the first root check passes, then the share drops
+            : p.EndsWith("b.pdf", StringComparison.Ordinal) || p.EndsWith("c.pdf", StringComparison.Ordinal);
+        await engine.ProcessAsync();
+        Assert.Equal(new[] { "Rossi/b.pdf", "Rossi/c.pdf" }, rig.Store.RelPaths("r1", "").OrderBy(x => x, StringComparer.Ordinal));
+    }
 }

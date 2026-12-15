@@ -209,6 +209,8 @@ public sealed class SyncEngine
             if (scanning) return;
             scanning = true;
             snapshot = roots.Values.ToList();
+            // Scheduled when the scan starts, so a ScanSoon() requested while it runs is not overwritten.
+            nextScan = clock.UtcNow + config.Rescan;
         }
         try
         {
@@ -220,7 +222,6 @@ public sealed class SyncEngine
             }
             lock (gate)
             {
-                nextScan = clock.UtcNow + config.Rescan;
                 if (anyReachable) store.SetMeta("last_sync", Epoch().ToString("R", System.Globalization.CultureInfo.InvariantCulture));
             }
         }
@@ -367,15 +368,20 @@ public sealed class SyncEngine
             rootsSnapshot = new Dictionary<string, WatchedRoot>(roots);
             candidates = store.FilesNeedingHash(Epoch(), config.MaxAttempts);
         }
-        var rootUpCache = new Dictionary<string, bool>();
+        var rootsDown = new HashSet<string>();
         var statted = new List<(FileRecord Rec, WatchedRoot Root, string Abs, FileMeta? Meta, bool RootUp)>();
         foreach (var rec in candidates)
         {
             if (!rootsSnapshot.TryGetValue(rec.RootId, out var root)) continue;
             var abs = PathUtil.Join(root.Path, rec.RelPath);
             var meta = fs.GetMeta(abs);
+            // Only "down" is remembered: an "up" answer goes stale if the share drops partway through a big batch.
             var up = true;
-            if (meta == null && !rootUpCache.TryGetValue(root.Id, out up)) rootUpCache[root.Id] = up = RootIsUp(root);
+            if (meta == null)
+            {
+                up = !rootsDown.Contains(root.Id) && RootIsUp(root);
+                if (!up) rootsDown.Add(root.Id);
+            }
             statted.Add((rec, root, abs, meta, up));
         }
 
