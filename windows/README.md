@@ -45,7 +45,7 @@ Requires the .NET 8 SDK.
 # Linux, macOS or Windows
 cd windows
 dotnet build                                   # Core, CLI, tests and the tray app
-dotnet test tests/FolderSync.Core.Tests        # 148 test cases, no Windows needed
+dotnet test tests/FolderSync.Core.Tests        # 155 test cases, no Windows needed
 ```
 
 The tray project sets `EnableWindowsTargeting`, so it also compiles on Linux and macOS (this was tried: it builds and cross-publishes). It can only run on Windows.

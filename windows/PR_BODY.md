@@ -44,6 +44,13 @@ Cheap fixes:
 - A token with characters invalid in a header is a token error (`NotConfigured`, blocks uploads with a clear message) instead of a transient one; it is also rejected when saved.
 - `RealFileSystem` checks `FileAttributes.ReparsePoint` before reading `LinkTarget` (no extra SMB round trip per entry). `AddFolder` rejects a symlink or junction as a watched folder with a clear message.
 
+### Round-2 review fixes
+
+- **Discarded watcher entries (`WatcherHub`).** `Entry` has a `Disposed` flag set in `Dispose()`; `Queue` checks it under the hub lock, so a callback that was blocked on the lock when its entry was discarded (root removed, watcher replaced after an overflow) does nothing. `Timer.Change` is also wrapped in a `try/catch (ObjectDisposedException)`, and the entry discarded by `StartOne` is disposed under the lock. Note: on .NET 8 `Timer.Change` on a disposed timer returns `false` instead of throwing, so the crash described in the review does not reproduce on this runtime; the real effect of the old code was a leaked timer on a dead entry feeding stale events to the engine. The tests cover that effect (the flag test fails when the check is removed); the `ObjectDisposedException` catch is defensive and not separately testable here.
+- `StartOne` has a `finally` that always removes the id from `starting`; an unexpected exception from `Build` leaves an entry without a watcher that `Refresh` retries. `Build` disposes a `FileSystemWatcher` that fails to enable. (Not testable on Linux: inotify does not throw when enabling on a vanished folder.)
+- `ScanAllAsync` schedules the next scan when the scan starts, so a `ScanSoon()` requested during a scan is no longer overwritten.
+- The hash batch remembers only "root is down" per root; an "up" answer is re-checked for each missing file, so a share dropping partway through a batch is not read as deletes.
+
 ### Open review notes
 
 Known and deliberately not fixed in this prototype:
@@ -54,12 +61,17 @@ Known and deliberately not fixed in this prototype:
 - The watcher debounce never flushes on a constantly busy folder; the periodic rescan covers it.
 - Overlapping roots are allowed.
 - Unexpected exceptions in the hash worker fault the batch with no backoff.
+- The `Changed` handler calls `GetMeta` on a network path while holding the engine lock (`SyncEngine.cs`, the `Changed` case of the upload result handler). It is a narrow window in which a share drop can freeze `Stats()`.
+- A watcher delete treats any null stat as a delete while the root is up (access denied, delete pending). It can cost a re-upload, never data.
+- Pause does not cancel up to 3 uploads already in flight.
+- `FileSystemWatcher.Dispose` may block on a dead SMB handle on the UI thread.
+- **Contract question for the real ingest API:** `Idempotency-Key = sha256` could make a server replay the first response for duplicate content and skip the second path's metadata, which conflicts with decision A (every path with its own metadata). Confirm when the real API is designed; consider keying by sha256 plus root plus relative path. The mock server does not dedupe on the header, so it is not visible there.
 
 ### Test results (Linux VM, .NET SDK 8.0.428)
 
 - `dotnet build` (solution: Core, Cli, Tray, tests): 0 warnings, 0 errors. The Tray project builds on Linux thanks to `EnableWindowsTargeting=true` in its csproj; `dotnet publish -r win-x64 --self-contained` also succeeds from Linux and produces a PE32+ GUI exe with `e_sqlite3.dll`.
-- `dotnet test tests/FolderSync.Core.Tests`: **148 passed, 0 failed** (85 test methods, theories expanded; was 125 before round-1 fixes), stable over repeated runs. Covers the file filter, SHA-256 vectors, SQLite state and exact prefix matching, backoff math, the upload contract (headers, fields, status classification, token never in errors), staging failures, engine behaviour (per-path upload, rename/copy, stability wait, retries, token block, rescan, credentials reset, pause/remove/credentials mid-batch, unreadable folders, symlinks, concurrency cap, fixed rescan interval), settings, and the read-only guard.
-- Mutation check: removing each of the generation check, the unreadable-folder guard, the exact prefix query, the transient staging classification and the Pause batch stop makes the matching tests fail. The same was done for every round-1 fix below (12 mutants, all caught).
+- `dotnet test tests/FolderSync.Core.Tests`: **155 passed, 0 failed** (92 test methods, theories expanded; 125 before the round-1 fixes, 148 before round 2), stable over repeated runs. Covers the file filter, SHA-256 vectors, SQLite state and exact prefix matching, backoff math, the upload contract (headers, fields, status classification, token never in errors), staging failures, engine behaviour (per-path upload, rename/copy, stability wait, retries, token block, rescan, credentials reset, pause/remove/credentials mid-batch, unreadable folders, symlinks, concurrency cap, fixed rescan interval), settings, and the read-only guard.
+- Mutation check: removing each of the generation check, the unreadable-folder guard, the exact prefix query, the transient staging classification and the Pause batch stop makes the matching tests fail. The same was done for every round-1 and round-2 fix below (all caught; the one exception is noted in round 2).
 - `windows/scripts/e2e.sh` against the Mac branch's mock server: **passed**. Wrong token: 3 requests for 8 files, then uploads paused, nothing stored. First scan: 5 documents uploaded (junk skipped, accented file name stored, the 503 on every first attempt retried). Second scan: no requests at all. Watched folder unchanged byte for byte and mtime for mtime. Watch mode (rescan 300 s, so only FileSystemWatcher): new file, rename, copy elsewhere and edit all sent (7 unique documents, 9 sources). State DB outside the watched folder.
 
 ### Verify on Windows
