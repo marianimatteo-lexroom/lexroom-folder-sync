@@ -66,6 +66,14 @@ Known and deliberately not fixed in this prototype:
 - Pause does not cancel up to 3 uploads already in flight.
 - `FileSystemWatcher.Dispose` may block on a dead SMB handle on the UI thread.
 - **Contract question for the real ingest API:** `Idempotency-Key = sha256` could make a server replay the first response for duplicate content and skip the second path's metadata, which conflicts with decision A (every path with its own metadata). Confirm when the real API is designed; consider keying by sha256 plus root plus relative path. The mock server does not dedupe on the header, so it is not visible there.
+- **Back-to-back rescans.** If a scan plus its upload batch takes longer than 5 minutes (big NAS), the next scan starts right away with no idle gap. Fix later with `nextScan = max(nextScan, now + Rescan)` at scan end, unless `ScanSoon` was requested.
+- **Deleting or renaming a large folder.** The watcher-delete path (`SyncEngine.cs`, `HandleChangesAsync`) calls `Forget` once per row under the engine lock without a transaction, so the tray can stall. Fix later by wrapping it in `store.Transaction`.
+- **`FileSystemWatcher.Dispose` under the hub lock.** `WatcherHub` disposes entries while holding its lock (`SetRoots`, `Refresh`, `StartOne`, `Dispose`), so a dead SMB handle can block the UI and other roots' callbacks. Fix later by disposing after the lock is released.
+- Minor:
+  - `Refresh` only walks `entries`, so a remove/re-add race can leave a root unwatched until the next `SetRoots`.
+  - `WatcherHub.Build`'s catch filter is narrow.
+  - `DpapiSecretStore.Load` does not catch `UnauthorizedAccessException`.
+  - `AddFolder`'s `Directory.Exists` blocks the dialog on an offline UNC path.
 
 ### Test results (Linux VM, .NET SDK 8.0.428)
 
