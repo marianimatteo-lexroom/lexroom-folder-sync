@@ -63,6 +63,89 @@ export LEXROOM_MOCK_TOKEN=demo-token-placeholder      # any placeholder; the ser
 
 Environment: `LEXROOM_MOCK_TOKEN` (required), `MOCK_DATA_DIR` (default `./data`: `files/<hash>` plus `index.json`), `MOCK_FAIL_FIRST=N` (return 503 for the first N attempts of every hash and path, to demo retries). Bytes are stored once per hash; every (root, path) sent is recorded as a source and the HTML page lists each source under its client/matter.
 
+## Upload into the Lexroom library (local bridge)
+
+> **`https://app.lexroom.ai` is not the endpoint.** It is the Next.js web app and has no `/v1/ingest`; `https://api.lexroom.ai/v1/ingest` is a 404 too. Pointing the app at either uploads nothing. The Mac app keeps talking to a small bridge on your own Mac (`http://localhost:8000`), and the bridge uploads into the production private library at https://app.lexroom.ai/library.
+
+`bridge/lexroom_bridge.py` implements the `POST /v1/ingest` contract the app already speaks and forwards each file to Lexroom. It needs only the Command Line Tools `python3` (3.9+, no `pip install`, standard library only) and listens on `127.0.0.1` only.
+
+```
+Mac app --POST /v1/ingest, Bearer <local token>--> bridge (127.0.0.1:8000)
+bridge --login (web Auth0 flow, once an hour)-----> app.lexroom.ai / auth.lexroom.ai
+bridge --document_signed_uri, PUT bytes, upload, upload_status--> api.lexroom.ai + storage
+```
+
+### Commands for the MacBook Air
+
+Run these in Terminal. The Lexroom password is typed at a hidden prompt, so it is never in the shell history, a file, or the repo.
+
+```bash
+git clone <repo> && cd lexroom-folder-sync && git checkout <this branch>
+scripts/make-app.sh                                       # builds with Command Line Tools only; creates dist/LexroomFolderSync.app
+
+# --- every time you start the bridge (keep this Terminal window open) ---
+export LEXROOM_EMAIL='you@your-firm.example'
+printf 'Lexroom password: '; read -rs LEXROOM_PASSWORD; echo; export LEXROOM_PASSWORD
+export LEXROOM_BRIDGE_TOKEN='choose-any-long-random-string'      # e.g. output of: python3 -c 'import secrets; print(secrets.token_urlsafe(24))'
+python3 bridge/lexroom_bridge.py                          # --port 8000 by default
+```
+
+The bridge logs in once at start and exits with an error if the email/password are rejected. It prints one line per file. Stop it with Ctrl-C. Do not run the mock server on the same port at the same time.
+
+Then, once: `open dist/LexroomFolderSync.app` -> menu bar icon -> **Open settings...**
+
+| Setting | Value |
+| --- | --- |
+| Endpoint URL | `http://localhost:8000` (then **Save endpoint**) |
+| API token | the same value as `LEXROOM_BRIDGE_TOKEN` (then **Save token**) |
+
+The token in Settings only protects the local bridge. It is not a Lexroom credential; the bridge uses its own Lexroom login. Use the same `LEXROOM_BRIDGE_TOKEN` on every start, or save the new value in Settings (saving a token makes the app re-send everything; the bridge answers already-uploaded files with `duplicate`).
+
+Then **Add folder...** and pick a test folder. Files show up in the library at https://app.lexroom.ai/library, in the same folder structure.
+
+### What the bridge does
+
+For each file the app sends, in order: it checks the local token, streams the body to a temp file and verifies the SHA-256 and size, then
+
+1. `POST https://api.lexroom.ai/v1/library/document_signed_uri` with `{"documents": ["<file name>"]}` (`Authorization: Bearer <access token>`, `X-Client-Type: app_lex`);
+2. `PUT`s the bytes to the signed URL with exactly `upload_headers` if given, else the file's Content-Type (no Lexroom `Authorization` header goes to storage);
+3. `POST /v1/library/upload` with `document_type: "MISC"`, `filename`/`download_filename` = the returned `object_name`, a new `correlation_id`, and `folder_path`;
+4. `POST /v1/library/upload_status` until `SUCCEEDED`, `EXISTS`, `EMPTY` or `FAILED`.
+
+Login is the web flow (`GET /api/auth/login`, Auth0 identifier then password pages, `GET /api/auth/session`); `POST /v1/login` is not used. The access token is renewed 5 minutes before it expires (read from the JWT `exp`, else every 50 minutes) and once more on any 401 from the API.
+
+**Choices**
+
+- **Folders.** `folder_path` is the directory part of `relative_path` (`Rossi vs Bianchi/Atti/citazione.pdf` -> folder `Rossi vs Bianchi/Atti`, file `citazione.pdf`). The watched root's name (`Clienti`) is not added, so the library mirrors the client folders directly; start the bridge with `--include-root` to prefix it (useful with several watched roots). Deeper than 8 levels is cut to the first 8. The signed-URL request uses the file name only; the folder goes in `folder_path`.
+- **Dedup.** One row per SHA-256 in `~/.lexroom-bridge/state.sqlite`. Bytes already uploaded return `200 {"status":"duplicate"}` and are not sent again, so rescans, copies in another folder and renames never create a second library copy (the flip side: a moved or renamed file does not move in the library, and a file deleted in the library is not re-uploaded unless you delete `state.sqlite` or its row). An edited file has a new hash and is uploaded as a new document.
+- **Wait for indexing.** The app answers `201 created` only after the library reports `SUCCEEDED`. The app gives up on a request after 60 s of silence, so the bridge waits at most 40 s (`--wait-seconds`); if indexing is slower it answers `503` + `Retry-After`, keeps polling in the background, and the app's normal retry (30 s, 60 s, ...) picks up the result without uploading the file again (also across a bridge restart).
+- **`EXISTS`** (the library says it already has it) is answered as `duplicate` and remembered. Assumption: it means the same document is present; if it can also mean "same name, different content" an edited file could be skipped.
+
+**Status codes the app sees**
+
+| Situation | Status | App behaviour |
+| --- | --- | --- |
+| uploaded and indexed (`SUCCEEDED`) | 201 `created` | done |
+| already uploaded / `EXISTS` | 200 `duplicate` | done |
+| wrong local token | 401 | uploads pause (fix the token in Settings) |
+| `.heic` (not in the library's supported types; no Lexroom call is made) or any type Lexroom lists as `rejected` / 415 | 415 | permanent, not retried; the file shows as an error until it changes or Rescan now |
+| bad `sha256`/size, empty file, `EMPTY`, `FAILED`, other Lexroom 4xx | 422 (400 for malformed requests, 413 too large) | permanent |
+| indexing still running after 40 s | 503 + Retry-After | retried, no re-upload |
+| Lexroom/storage down or 5xx, 429, network error | 502 / 429 / 503 | retried with backoff |
+| bridge cannot log in to Lexroom (bad email/password, changed login flow), or Lexroom rejects the login | 503 with a message | retried a few times; read the Terminal output |
+
+Lexroom login problems are deliberately not mapped to 401/403: those mean "the local token is wrong" to the app. Credentials are read only from `LEXROOM_EMAIL`/`LEXROOM_PASSWORD`, are never logged, written to disk, or put in a response. Plain `http` is accepted for `LEXROOM_APP_URL`/`LEXROOM_API_URL` (test overrides) only on localhost.
+
+### Tests and troubleshooting
+
+```bash
+cd bridge && python3 -m unittest -v        # against a fake Lexroom + storage on localhost; no network, no credentials, no pip
+```
+
+- `CERTIFICATE_VERIFY_FAILED` from the bridge: run `export SSL_CERT_FILE=/etc/ssl/cert.pem` and start it again.
+- `login did not complete` / `unexpected login page`: Auth0 is showing a page the bridge does not know (for example a captcha, MFA or a changed flow). The bridge cannot get past MFA; use an account without it.
+- Library upload API and login flow details are taken from the written contract; see "Not verified" in the pull request.
+
 ## Run the macOS app
 
 ```bash
