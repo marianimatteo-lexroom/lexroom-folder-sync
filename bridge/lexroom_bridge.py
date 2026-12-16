@@ -302,6 +302,9 @@ class LibraryClient:
 
     def put_file(self, signed_url: str, path: str, size: int, headers: Optional[Dict[str, str]], content_type: str) -> None:
         """PUT the bytes to storage. The Lexroom Authorization header is never sent here."""
+        parts = urllib.parse.urlsplit(signed_url)
+        if parts.scheme != "https" and not (parts.scheme == "http" and (parts.hostname or "") in ("localhost", "127.0.0.1", "::1")):
+            raise BridgeError(502, "Lexroom returned a storage URL that is not https")
         send = dict(headers) if headers else {"Content-Type": content_type}
         send["Content-Length"] = str(size)
         with open(path, "rb") as fh:

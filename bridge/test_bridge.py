@@ -203,6 +203,10 @@ class Rejections(BridgeCase):
         self.assertIsNone(self.state.get(hashlib.sha256(PDF).hexdigest()))
         self.assertEqual(self.post()[0], 201)
 
+    def test_non_https_storage_url_is_refused(self):
+        with self.assertRaises(lb.BridgeError):
+            self.bridge.library.put_file("http://example.com/x", __file__, 1, None, "application/pdf")
+
     def test_storage_failure_is_transient(self):
         self.fake.storage_status = 403
         self.assertEqual(self.post()[0], 502)

@@ -134,7 +134,7 @@ Login is the web flow (`GET /api/auth/login`, Auth0 identifier then password pag
 | Lexroom/storage down or 5xx, 429, network error | 502 / 429 / 503 | retried with backoff |
 | bridge cannot log in to Lexroom (bad email/password, changed login flow), or Lexroom rejects the login | 503 with a message | retried a few times; read the Terminal output |
 
-Lexroom login problems are deliberately not mapped to 401/403: those mean "the local token is wrong" to the app. Credentials are read only from `LEXROOM_EMAIL`/`LEXROOM_PASSWORD`, are never logged, written to disk, or put in a response. Plain `http` is accepted for `LEXROOM_APP_URL`/`LEXROOM_API_URL` (test overrides) only on localhost.
+Lexroom login problems are deliberately not mapped to 401/403: those mean "the local token is wrong" to the app. Credentials are read only from `LEXROOM_EMAIL`/`LEXROOM_PASSWORD`, are never logged, written to disk, or put in a response. (`state.sqlite` holds only content hashes, relative paths, and library ids.) Plain `http` is accepted for `LEXROOM_APP_URL`/`LEXROOM_API_URL` (test overrides) only on localhost.
 
 ### Tests and troubleshooting
 
